@@ -1,0 +1,113 @@
+const test = require("node:test");
+const assert = require("node:assert");
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const snapshot = {
+  result: {
+    snapshot: {
+      workspaces: [
+        { workspace_id: "w1", label: "demo" },
+        { workspace_id: "w2", label: "research" },
+      ],
+      agents: [
+        { pane_id: "w1:p1", workspace_id: "w1", name: "lead" },
+        { pane_id: "w1:p2", workspace_id: "w1", name: "helper" },
+        { pane_id: "w2:p1", workspace_id: "w2" },
+      ],
+    },
+  },
+};
+
+// agent-graph.sh against a fake herdr that serves `snapshot` and records report-metadata calls
+function setup() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-graph-"));
+  fs.writeFileSync(path.join(dir, "snap.json"), JSON.stringify(snapshot));
+  const fake = path.join(dir, "herdr");
+  fs.writeFileSync(
+    fake,
+    `#!/bin/sh
+case "$1 $2" in
+  "api snapshot") cat '${dir}/snap.json' ;;
+  "pane report-metadata") shift 2; (IFS='|'; printf '%s\\n' "$*") >> '${dir}/calls' ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const hook = (pane, payload, env = {}) =>
+    execFileSync("sh", [path.join(__dirname, "agent-graph.sh")], {
+      input: JSON.stringify(payload),
+      env: { ...process.env, HERDR_ENV: "1", HERDR_PANE_ID: pane, HERDR_BIN_PATH: fake, XDG_STATE_HOME: dir, ...env },
+    });
+  const bash = (pane, command, env) => hook(pane, { hook_event_name: "PreToolUse", tool_input: { command } }, env);
+  // recorded calls as { pane, token: value }
+  const calls = () => {
+    const f = path.join(dir, "calls");
+    if (!fs.existsSync(f)) return [];
+    return fs.readFileSync(f, "utf8").trim().split("\n").map((line) => {
+      const [pane, ...args] = line.split("|");
+      assert.deepStrictEqual(args.slice(0, 4), ["--source", "agent-graph", "--ttl-ms", "3600000"]);
+      const tokens = { pane };
+      for (let i = 4; i < args.length; i += 2) {
+        assert.strictEqual(args[i], "--token");
+        const [name, ...value] = args[i + 1].split("=");
+        tokens[name] = value.join("=");
+      }
+      return tokens;
+    });
+  };
+  return { dir, hook, bash, calls };
+}
+
+test("herdr calls show as calls_out on the caller and calls_in on the agent reached", () => {
+  const { bash, calls } = setup();
+  bash("w1:p1", 'herdr agent prompt helper "hi" --wait && "$HERDR_BIN_PATH" pane read w2:p1');
+  bash("w1:p1", "herdr pane read w9:p9; herdr pane read w1:p1"); // a pane without an agent; its own pane is skipped
+  bash("w2:p1", "herdr agent prompt 'helper' ok");
+  bash("w1:p1", "ls; herdr agent list; herdr agent prompt --help"); // no calls, no reports
+  bash("w1:p1", "herdr agent prompt helper hi", { HERDR_ENV: "" }); // outside Herdr: nothing
+  assert.deepStrictEqual(calls(), [
+    { pane: "w1:p1", calls_out: "→ helper", calls_in: "" },
+    { pane: "w1:p2", calls_out: "", calls_in: "← lead" },
+    { pane: "w1:p1", calls_out: "→ research, helper", calls_in: "" },
+    { pane: "w2:p1", calls_out: "", calls_in: "← lead" },
+    { pane: "w1:p1", calls_out: "→ w9:p9, research, helper", calls_in: "" },
+    { pane: "w2:p1", calls_out: "→ helper", calls_in: "← lead" },
+    { pane: "w1:p2", calls_out: "", calls_in: "← research, lead" },
+  ]);
+});
+
+test("a repeated call moves to the front, calls older than an hour drop off", () => {
+  const { dir, bash, calls } = setup();
+  const now = Math.floor(Date.now() / 1000);
+  fs.mkdirSync(path.join(dir, "herdr-agent-graph"));
+  fs.writeFileSync(path.join(dir, "herdr-agent-graph", "calls-w1:p1"), `${now - 4000} out ghost\n${now - 1000} out helper\n`);
+  bash("w1:p1", "herdr pane read w2:p1");
+  bash("w1:p1", "herdr agent prompt helper again");
+  assert.deepStrictEqual(calls().filter((c) => c.pane === "w1:p1").map((c) => c.calls_out), [
+    "→ research, helper",
+    "→ helper, research",
+  ]);
+});
+
+test("subagents shows the running subagents until they stop", () => {
+  const { hook, calls } = setup();
+  const sub = (event, id, type) => hook("w1:p1", { hook_event_name: event, agent_id: id, agent_type: type });
+  sub("SubagentStart", "a1", "Explore");
+  sub("SubagentStart", "a2", "Explore");
+  sub("SubagentStart", "a3", "Plan");
+  sub("SubagentStop", "a2", "Explore");
+  sub("SubagentStop", "h1", ""); // internal helper: ignored
+  sub("SubagentStop", "a1", "Explore");
+  sub("SubagentStop", "a3", "Plan");
+  assert.deepStrictEqual(calls().map((c) => c.subagents), [
+    "◐ Explore",
+    "◐ Explore ×2",
+    "◐ Explore ×2, Plan",
+    "◐ Explore, Plan",
+    "◐ Plan",
+    "",
+  ]);
+});

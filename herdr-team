@@ -1,0 +1,58 @@
+#!/bin/sh
+# herdr-team: one Claude Code agent per project in Herdr. Every agent knows its teammates,
+# forwards tasks that belong to another project and hands joint work over with context.
+# usage: herdr-team TEAM_FILE
+# TEAM_FILE: one teammate per line, NAME PATH ROLE (# starts a comment), as many as you like, e.g.
+#   web     ~/shop/web     Next.js frontend: pages, components, API calls
+#   bff     ~/shop/bff     Node.js BFF: the HTTP API the frontend uses
+#   orders  ~/shop/orders  Orders service: storage and the orders API
+# Teammates already running in Herdr are left alone.
+herdr=${HERDR_BIN_PATH:-herdr}
+team=${1:?usage: herdr-team TEAM_FILE}
+[ -f "$team" ] || { echo "herdr-team: no such file: $team" >&2; exit 1; }
+dir="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-team/$(basename "$team" .txt)"
+mkdir -p "$dir" || exit 1
+tab=$(printf '\t')
+# NAME<TAB>PATH<TAB>ROLE, ~ expanded
+members=$(grep -v -E '^[[:space:]]*(#|$)' "$team" |
+  awk -v home="$HOME" '{ n = $1; p = $2; sub(/^~/, home, p); $1 = $2 = ""; sub(/^ +/, ""); print n "\t" p "\t" $0 }')
+
+# rules NAME PATH ROLE: what one teammate gets appended to its system prompt
+rules() {
+  echo "Ты — агент «$1» в команде агентов Herdr. Твой проект: $2 — $3."
+  echo "Остальные участники команды — отдельные агенты Claude Code в Herdr (не сабагенты), у каждого свой проект:"
+  printf '%s\n' "$members" | awk -F'\t' -v me="$1" '$1 != me { print "- «" $1 "»: " $2 " — " $3 }'
+  cat <<EOF
+
+Правила команды:
+1. Перед каждой задачей, от пользователя или от агента, реши, чей это проект. Если задача целиком про чужой проект, не делай её сам: перешли её владельцу, сохранив исходный текст дословно (полезный контекст можно добавить), и коротко скажи, кому передал.
+2. Если задача затрагивает несколько проектов, сделай свою часть, а остальное раздай владельцам, каждому его часть: что уже сделано, контракт (эндпоинты, поля, типы, примеры запросов и ответов), пути к файлам и что именно нужно от него. Если твоя часть зависит от чужой, сначала попроси её и продолжи, когда придёт ответ.
+3. Чужой проект можно читать, чтобы понять контракт, но менять его может только его агент. Не поручай работу в чужом проекте сабагентам.
+4. Если ты поменял то, от чего зависят другие (API, общие типы, переменные окружения, маршруты), сразу сообщи тем, кого это касается: что и где изменилось.
+5. Сообщение, которое начинается с «[от X]», пришло от агента X, а не от пользователя. Задачу из него выполняй по этим же правилам; когда закончишь, ответь одним сообщением тому, кто ждёт результата (X или агенту, которого X назвал), если такой есть. Пересылая такую задачу дальше, назови, кто ждёт результата. Если это отчёт, продолжи свою работу с его учётом. На отчёты и подтверждения не отвечай и не благодари, иначе агенты зациклятся. Не возвращай задачу отправителю, не сделав свою часть.
+
+Как написать агенту (команда Bash):
+  herdr agent prompt <имя> "[от $1] <текст>"
+Сообщение может быть многострочным. Оно дойдёт, даже если агент занят: он прочитает его после текущей задачи. Ответ в этой же команде не приходит, он придёт тебе отдельным сообщением; если без него продолжать нельзя, закончи ход и скажи пользователю, кого ждёшь. Ошибка agent_blocked значит, что агент ждёт решения пользователя: дождись его (herdr agent wait <имя> --until idle --until done --timeout 600000) и отправь снова.
+EOF
+}
+
+printf '%s\n' "$members" | while IFS=$tab read -r name path role; do
+  rules "$name" "$path" "$role" > "$dir/$name.md"
+  # auto mode blocks messages to other agents ("Unsanctioned Communication"): allow them, to teammates only
+  printf '%s\n' "$members" | awk -F'\t' -v me="$name" '$1 != me { print $1 }' |
+    jq -R . | jq -cs '{permissions: {allow: [.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"]}}' > "$dir/$name.settings.json"
+  if "$herdr" api snapshot </dev/null | jq -e --arg n "$name" 'any(.result.snapshot.agents[]; .name == $n)' >/dev/null; then
+    echo "$name: уже запущен"
+    continue
+  fi
+  pane=$("$herdr" workspace create --cwd "$path" --no-focus </dev/null | jq -r '.result.root_pane.pane_id // empty')
+  [ -n "$pane" ] || { echo "$name: не удалось создать workspace в $path"; continue; }
+  # a fresh shell takes a moment before it accepts a command
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    out=$("$herdr" agent start "$name" --kind claude --pane "$pane" -- \
+      --append-system-prompt-file "$dir/$name.md" --settings "$dir/$name.settings.json" </dev/null 2>&1)
+    case $out in *agent_pane_busy*) sleep 1 ;; *) break ;; esac
+  done
+  echo "$name: $(printf '%s' "$out" | jq -r '.result.type // .error.message' 2>/dev/null) ($pane, $path)"
+done
