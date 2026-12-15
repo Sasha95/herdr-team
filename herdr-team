@@ -1,25 +1,53 @@
 #!/bin/sh
 # herdr-team: one Claude Code agent per project in Herdr. Every agent knows its teammates,
 # forwards tasks that belong to another project and hands joint work over with context.
-# usage: herdr-team TEAM_FILE
+# The first teammate is the team lead: the only one who talks to other teams, through their leads.
+# usage: herdr-team TEAM_FILE    start the team
+#        herdr-team --teams      list the teams started on this machine, lead first
 # TEAM_FILE: one teammate per line, NAME PATH ROLE (# starts a comment), as many as you like, e.g.
 #   web     ~/shop/web     Next.js frontend: pages, components, API calls
 #   bff     ~/shop/bff     Node.js BFF: the HTTP API the frontend uses
 #   orders  ~/shop/orders  Orders service: storage and the orders API
-# Teammates already running in Herdr are left alone.
+# Teammates already running in Herdr are left alone. A lead started here gets the team graph on its right.
 herdr=${HERDR_BIN_PATH:-herdr}
-team=${1:?usage: herdr-team TEAM_FILE}
-[ -f "$team" ] || { echo "herdr-team: no such file: $team" >&2; exit 1; }
-dir="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-team/$(basename "$team" .txt)"
-mkdir -p "$dir" || exit 1
+root="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-team"
+self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+graph="$HOME/.claude/hooks/agent-graph.py"
 tab=$(printf '\t')
+
+# teams: TEAM<TAB>NAME<TAB>PATH<TAB>ROLE of every team started here, each team's lead first
+teams() {
+  for f in "$root"/*/team.tsv; do
+    [ -f "$f" ] && awk -v t="$(basename "$(dirname "$f")")" '{ print t "\t" $0 }' "$f"
+  done
+}
+# listing SKIP: the teams other than SKIP, with their lead and teammates
+listing() {
+  teams | awk -F'\t' -v skip="$1" '$1 != skip {
+    if ($1 != t) { t = $1; print "«" t "» — lead «" $2 "»:" }
+    print "- «" $2 "»: " $3 " — " $4 }'
+}
+if [ "$1" = --teams ]; then
+  listing ""
+  exit 0
+fi
+
+team=${1:?usage: herdr-team TEAM_FILE | herdr-team --teams}
+[ -f "$team" ] || { echo "herdr-team: no such file: $team" >&2; exit 1; }
+label=$(basename "$team" .txt)
+dir="$root/$label"
+mkdir -p "$dir" || exit 1
 # NAME<TAB>PATH<TAB>ROLE, ~ expanded
 members=$(grep -v -E '^[[:space:]]*(#|$)' "$team" |
   awk -v home="$HOME" '{ n = $1; p = $2; sub(/^~/, home, p); $1 = $2 = ""; sub(/^ +/, ""); print n "\t" p "\t" $0 }')
+lead=$(printf '%s\n' "$members" | head -n 1 | cut -f1)
+printf '%s\n' "$members" > "$dir/team.tsv"
+# TEAM<TAB>LEAD of the other teams
+leads=$(teams | awk -F'\t' -v t="$label" '$1 != t && !seen[$1]++ { print $1 "\t" $2 }')
 
 # rules NAME PATH ROLE: what one teammate gets appended to its system prompt
 rules() {
-  echo "Ты — агент «$1» в команде агентов Herdr. Твой проект: $2 — $3."
+  echo "Ты — агент «$1» в команде агентов Herdr «${label}». Твой проект: $2 — $3."
   echo "Остальные участники команды — отдельные агенты Claude Code в Herdr (не сабагенты), у каждого свой проект:"
   printf '%s\n' "$members" | awk -F'\t' -v me="$1" '$1 != me { print "- «" $1 "»: " $2 " — " $3 }'
   cat <<EOF
@@ -30,6 +58,18 @@ rules() {
 3. Чужой проект можно читать, чтобы понять контракт, но менять его может только его агент. Не поручай работу в чужом проекте сабагентам.
 4. Если ты поменял то, от чего зависят другие (API, общие типы, переменные окружения, маршруты), сразу сообщи тем, кого это касается: что и где изменилось.
 5. Сообщение, которое начинается с «[от X]», пришло от агента X, а не от пользователя. Задачу из него выполняй по этим же правилам; когда закончишь, ответь одним сообщением тому, кто ждёт результата (X или агенту, которого X назвал), если такой есть. Пересылая такую задачу дальше, назови, кто ждёт результата. Если это отчёт, продолжи свою работу с его учётом. На отчёты и подтверждения не отвечай и не благодари, иначе агенты зациклятся. Не возвращай задачу отправителю, не сделав свою часть.
+EOF
+  if [ "$1" = "$lead" ]; then
+    cat <<EOF
+6. Ты — lead команды «${label}»: только ты общаешься с другими командами Herdr. Задачу или вопрос для другой команды отправляй её lead'у и назови, кто ждёт результата; её участникам напрямую не пиши. Задачу от lead'а другой команды выполняй по этим же правилам: раздай своим и ответь ему одним сообщением.
+
+Другие команды Herdr (свежий список: $self --teams):
+EOF
+    listing "$label" | grep . || echo "пока нет"
+  else
+    echo "6. Задачу или вопрос для другой команды Herdr не отправляй её участникам: передай своему lead'у «${lead}», он свяжется с их lead'ом."
+  fi
+  cat <<EOF
 
 Как написать агенту (команда Bash):
   herdr agent prompt <имя> "[от $1] <текст>"
@@ -39,15 +79,35 @@ EOF
 
 printf '%s\n' "$members" | while IFS=$tab read -r name path role; do
   rules "$name" "$path" "$role" > "$dir/$name.md"
-  # auto mode blocks messages to other agents ("Unsanctioned Communication"): allow them, to teammates only
-  printf '%s\n' "$members" | awk -F'\t' -v me="$name" '$1 != me { print $1 }' |
-    jq -R . | jq -cs '{permissions: {allow: [.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"]}}' > "$dir/$name.settings.json"
+  # auto mode blocks messages to other agents ("Unsanctioned Communication"): allow them, to teammates only,
+  # and for the lead also to the other teams' leads and the team list. With the graph installed, its status line
+  # reports the teammate's branch and context use to the graph and the sidebar.
+  status_line=
+  [ -f "$graph" ] && status_line="python3 '$graph' statusline"
+  is_lead=false
+  [ "$name" = "$lead" ] && is_lead=true
+  { printf '%s\n' "$members" | awk -F'\t' -v me="$name" '$1 != me { print $1 }'
+    if $is_lead; then printf '%s\n' "$leads" | cut -f2; fi; } | grep . |
+    jq -R . | jq -cs --argjson lead "$is_lead" --arg teams "$self --teams" --arg sl "$status_line" \
+      '{permissions: {allow: ([.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"] + if $lead then ["Bash(\($teams))"] else [] end)}}
+       + if $sl != "" then {statusLine: {type: "command", command: $sl}} else {} end' \
+      > "$dir/$name.settings.json"
   if "$herdr" api snapshot </dev/null | jq -e --arg n "$name" 'any(.result.snapshot.agents[]; .name == $n)' >/dev/null; then
     echo "$name: уже запущен"
     continue
   fi
-  pane=$("$herdr" workspace create --cwd "$path" --no-focus </dev/null | jq -r '.result.root_pane.pane_id // empty')
-  [ -n "$pane" ] || { echo "$name: не удалось создать workspace в $path"; continue; }
+  # one workspace per team, a tab per teammate, the pane named after the project folder:
+  # the sidebar shows "team · teammate · folder"
+  ws=$("$herdr" workspace list </dev/null | jq -r --arg l "$label" 'first(.result.workspaces[]? | select(.label == $l)) | .workspace_id')
+  if [ -n "$ws" ]; then
+    pane=$("$herdr" tab create --workspace "$ws" --cwd "$path" --label "$name" --no-focus </dev/null | jq -r '.result.root_pane.pane_id // empty')
+  else
+    created=$("$herdr" workspace create --cwd "$path" --label "$label" --no-focus </dev/null)
+    pane=$(printf '%s' "$created" | jq -r '.result.root_pane.pane_id // empty')
+    "$herdr" tab rename "$(printf '%s' "$created" | jq -r '.result.tab.tab_id')" "$name" </dev/null >/dev/null
+  fi
+  [ -n "$pane" ] || { echo "$name: не удалось создать вкладку в $path"; continue; }
+  "$herdr" pane rename "$pane" "$(basename "$path")" </dev/null >/dev/null
   # a fresh shell takes a moment before it accepts a command
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     out=$("$herdr" agent start "$name" --kind claude --pane "$pane" -- \
@@ -55,4 +115,18 @@ printf '%s\n' "$members" | while IFS=$tab read -r name path role; do
     case $out in *agent_pane_busy*) sleep 1 ;; *) break ;; esac
   done
   echo "$name: $(printf '%s' "$out" | jq -r '.result.type // .error.message' 2>/dev/null) ($pane, $path)"
+  # the lead gets the team graph on its right
+  if [ "$name" = "$lead" ] && [ -f "$graph" ] && printf '%s' "$out" | grep -q agent_started; then
+    g=$("$herdr" pane split --pane "$pane" --direction right --no-focus </dev/null | jq -r '.result.pane.pane_id // empty')
+    [ -n "$g" ] && "$herdr" pane run "$g" "python3 '$graph' --team '$label'" </dev/null >/dev/null
+  fi
+done
+
+# the other teams' leads may now message this team's lead (a running lead picks it up when restarted)
+printf '%s\n' "$leads" | while IFS=$tab read -r t l; do
+  f="$root/$t/$l.settings.json"
+  [ -n "$l" ] && [ -f "$f" ] || continue
+  new=$(jq -c --arg n "$lead" '.permissions.allow as $a
+    | .permissions.allow = $a + (["Bash(herdr agent prompt \($n):*)", "Bash(herdr agent wait \($n):*)"] - $a)' "$f") &&
+    printf '%s\n' "$new" > "$f"
 done

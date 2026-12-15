@@ -111,3 +111,44 @@ test("subagents shows the running subagents until they stop", () => {
     "",
   ]);
 });
+
+// teams as herdr-team leaves them: one <name>.md per teammate
+function teams(dir, layout) {
+  for (const [team, names] of Object.entries(layout)) {
+    fs.mkdirSync(path.join(dir, "herdr-team", team), { recursive: true });
+    for (const n of names) fs.writeFileSync(path.join(dir, "herdr-team", team, n + ".md"), "");
+  }
+}
+const log = (dir, team) => {
+  const f = path.join(dir, "herdr-agent-graph", `team-${team}.jsonl`);
+  if (!fs.existsSync(f)) return [];
+  return fs.readFileSync(f, "utf8").trim().split("\n").map((l) => {
+    const { ts, ...e } = JSON.parse(l);
+    assert.ok(ts > 0);
+    return e;
+  });
+};
+
+test("messages between teammates go to the team log for the graph, without the [от X] prefix", () => {
+  const { dir, bash } = setup();
+  teams(dir, { demo: ["lead", "helper"] });
+  bash("w1:p1", "herdr agent prompt helper '[от lead] it'\\''s line one\nline two' --wait");
+  bash("w2:p1", "herdr agent prompt helper hi"); // an agent outside any team: not logged
+  bash("w1:p1", "herdr pane read w1:p2"); // not a message
+  assert.deepStrictEqual(log(dir, "demo"), [
+    { from: "lead", to: "helper", from_team: "demo", to_team: "demo", text: "it's line one\nline two" },
+  ]);
+});
+
+test("a message to another team goes to the logs of both teams", () => {
+  const { dir, bash } = setup();
+  teams(dir, { shop: ["lead"], ops: ["helper"] });
+  bash("w1:p1", 'herdr agent prompt helper "[от lead] нужна база"');
+  const e = { from: "lead", to: "helper", from_team: "shop", to_team: "ops", text: "нужна база" };
+  assert.deepStrictEqual(log(dir, "shop"), [e]);
+  assert.deepStrictEqual(log(dir, "ops"), [e]);
+});
+
+test("the graph: parser, team log, team nodes and frames at several sizes", () => {
+  assert.strictEqual(execFileSync("python3", [path.join(__dirname, "agent-graph.py"), "selftest"], { encoding: "utf8" }), "ok\n");
+});

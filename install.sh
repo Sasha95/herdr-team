@@ -8,10 +8,10 @@ for c in "$herdr" jq; do
   command -v "$c" >/dev/null || { echo "install: не найден $c" >&2; exit 1; }
 done
 
-# 1. the hook script
+# 1. the hook script and the team graph it logs for
 mkdir -p "$HOME/.claude/hooks"
-cp agent-graph.sh "$HOME/.claude/hooks/agent-graph.sh"
-echo "хук: ~/.claude/hooks/agent-graph.sh"
+cp agent-graph.sh agent-graph.py "$HOME/.claude/hooks/"
+echo "хук: ~/.claude/hooks/agent-graph.sh, граф команды: ~/.claude/hooks/agent-graph.py"
 
 # 2. Claude Code runs it on PreToolUse (Bash), SubagentStart and SubagentStop
 settings=$HOME/.claude/settings.json
@@ -43,8 +43,9 @@ else
 
 [ui.sidebar.agents]
 rows = [
-  ["state_icon", "machine", "workspace", "tab"],
+  ["state_icon", "machine", "workspace", "tab", "pane"],
   ["agent"],
+  ["$branch", "$ctx"],
   ["$subagents"],
   ["$calls_out", "$calls_in"],
 ]
