@@ -4,6 +4,7 @@
 #   $subagents  "◐ Explore ×2, Plan"  subagents running now
 #   $calls_out  "→ helper, research"  agents/panes this agent reached with the herdr CLI in the last hour
 #   $calls_in   "← lead"              agents that reached this one
+# It also logs messages between agents of herdr-teams for the team graph, agent-graph.py next to this file.
 # Rows that show them, in ~/.config/herdr/config.toml:
 #   [ui.sidebar.agents]
 #   rows = [["state_icon", "machine", "workspace", "tab"], ["agent"], ["$subagents"], ["$calls_out", "$calls_in"]]
@@ -56,6 +57,9 @@ PreToolUse)
       | @tsv'
   }
   mine=$(who "$me" | cut -f2)
+  # messages between agents of herdr-teams, for the team graph
+  py="$(dirname "$0")/agent-graph.py"
+  [ -n "$mine" ] && [ -f "$py" ] && printf '%s' "$input" | python3 "$py" log "$mine" >/dev/null 2>&1
   printf '%s\n' "$targets" | while read -r t; do
     hit=$(who "$t")
     tp=$(printf '%s' "$hit" | cut -f1)

@@ -8,8 +8,9 @@ const path = require("node:path");
 const rows = `
 [ui.sidebar.agents]
 rows = [
-  ["state_icon", "machine", "workspace", "tab"],
+  ["state_icon", "machine", "workspace", "tab", "pane"],
   ["agent"],
+  ["$branch", "$ctx"],
   ["$subagents"],
   ["$calls_out", "$calls_in"],
 ]
@@ -48,7 +49,9 @@ test("installs the hook, its three settings entries and the sidebar rows once, k
   install();
   const again = install();
 
-  assert.strictEqual(read(".claude", "hooks", "agent-graph.sh"), fs.readFileSync(path.join(__dirname, "agent-graph.sh"), "utf8"));
+  for (const f of ["agent-graph.sh", "agent-graph.py"]) {
+    assert.strictEqual(read(".claude", "hooks", f), fs.readFileSync(path.join(__dirname, f), "utf8"));
+  }
   const hook = [{ type: "command", command: `sh '${home}/.claude/hooks/agent-graph.sh'`, timeout: 5 }];
   assert.deepStrictEqual(JSON.parse(read(".claude", "settings.json")), {
     model: "opus",

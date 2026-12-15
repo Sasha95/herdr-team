@@ -1,0 +1,15 @@
+# Строки сайдбара herdr для herdr-team: ветка и контекст, сабагенты, кто кому писал.
+# Слей с ~/.config/herdr/config.toml. rows_by_agent.claude — только для агентов Claude Code;
+# install.sh пишет те же строки в [ui.sidebar.agents] rows, для всех агентов.
+[ui.sidebar.agents.rows_by_agent]
+claude = [
+  ["state_icon", "machine", "workspace", "tab", "pane"],
+  ["terminal_title_stripped"],
+  [{ token = "$branch", fg = "#a6e3a1" }, "$ctx"],
+  ["agent"],
+  ["$subagents"],
+  ["$calls_out", "$calls_in"],
+]
+
+[ui.sidebar.spaces]
+rows = [["state_icon", "workspace"], ["branch", "git_status"]]
