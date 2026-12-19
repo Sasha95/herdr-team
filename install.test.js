@@ -58,8 +58,8 @@ test("installs the hook, its three settings entries and the sidebar rows once, k
     hooks: { PreToolUse: [other, { matcher: "Bash", hooks: hook }], SubagentStart: [{ hooks: hook }], SubagentStop: [{ hooks: hook }] },
   });
   assert.strictEqual(read(".config", "herdr", "config.toml"), "onboarding = false\n" + rows);
-  assert.match(again, /хук уже подключён/);
-  assert.match(again, /строки в сайдбаре уже настроены/);
+  assert.match(again, /hook already registered/);
+  assert.match(again, /sidebar rows already configured/);
   assert.deepStrictEqual(read("calls").trim().split("\n"), ["config check", "server reload-config", "server reload-config"]);
 });
 

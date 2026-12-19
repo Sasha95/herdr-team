@@ -41,12 +41,12 @@ TEXT, SUB, DIM, FAINT, WHITE = (205, 214, 244), (166, 173, 200), (127, 132, 156)
 PALETTE = [(203, 166, 247), (148, 226, 213), (137, 180, 250), (250, 179, 135),
            (245, 194, 231), (249, 226, 175), (166, 227, 161), (116, 199, 236)]
 STATUS = {  # icon (None = spinner), label, colour
-    "working": (None, "работает", (249, 226, 175)),
-    "blocked": ("⚠", "ждёт решения", (243, 139, 168)),
-    "done": ("✓", "готово", (166, 227, 161)),
-    "idle": ("○", "свободен", (127, 132, 156)),
-    "unknown": ("?", "неизвестно", (127, 132, 156)),
-    "offline": ("×", "не запущен", (88, 91, 112)),
+    "working": (None, "working", (249, 226, 175)),
+    "blocked": ("⚠", "needs input", (243, 139, 168)),
+    "done": ("✓", "done", (166, 227, 161)),
+    "idle": ("○", "idle", (127, 132, 156)),
+    "unknown": ("?", "unknown", (127, 132, 156)),
+    "offline": ("×", "not running", (88, 91, 112)),
 }
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -77,7 +77,7 @@ def log_path(team):
 
 OPS = {";", "&", "&&", "|", "||", "(", ")", ";;", "|&"}
 VALUED = {"--timeout", "--until"}
-PREFIX = re.compile(r"^\s*\[от [^\]]*\]\s*")
+PREFIX = re.compile(r"^\s*\[from [^\]]*\]\s*")
 
 
 def prompts(command):
@@ -532,7 +532,7 @@ class View:
             if a not in center or b not in center or now - p["t0"] >= LABEL_S:
                 continue
             m = lerp(center[a], center[b], 0.5)
-            label = "«" + cut(p["text"], max(8, min(28, w // 3))) + "»"
+            label = '"' + cut(p["text"], max(8, min(28, w // 3))) + '"'
             fade = max(0.0, (now - p["t0"] - (LABEL_S - 1.5)) / 1.5)
             cv.put(int(m[0] // 2) - len(label) // 2, int(m[1] // 4) - 1, label, mix(self.color[a], FAINT, fade))
 
@@ -550,7 +550,7 @@ class View:
         cv.put(1, 0, "◆", mix(self.color[self.names[0]], WHITE, 0.3 + 0.3 * math.sin(now * 2)), True)
         cv.put(3, 0, f"herdr · {self.team}", TEXT, True)
         hour = sum(1 for e in self.feed.events if now - e["ts"] < 3600)
-        info = f"{hour} за час  {datetime.fromtimestamp(now):%H:%M:%S}"
+        info = f"{hour} in the last hour  {datetime.fromtimestamp(now):%H:%M:%S}"
         cv.put(w - len(info) - 1, 0, info, DIM)
 
     def draw_node(self, cv, name, box, now):
@@ -584,7 +584,7 @@ class View:
 
     def draw_branch(self, cv, x, y, width, name, extra=""):
         branch = (self.agents.status.get(name) or {}).get("branch") if name else None
-        text = f"⎇ {branch}" if branch else ("⎇ не git" if name in self.agents.status else "")
+        text = f"⎇ {branch}" if branch else ("⎇ no git" if name in self.agents.status else "")
         cv.put(x, y, cut(text, width), (166, 227, 161) if branch else DIM)
         if extra and len(text) + 2 + len(extra) <= width:
             cv.put(x + width - len(extra), y, extra, DIM)
@@ -603,9 +603,9 @@ class View:
             cv.put(x + full, y, "▱" * (bar_w - full), FAINT)
             cv.put(x + bar_w, y, label, col, True)
         elif st.get("tokens"):
-            cv.put(x, y, cut(f"контекст ≈{round(st['tokens'] / 1000)}k", width - len(tail)), SUB)
+            cv.put(x, y, cut(f"context ≈{round(st['tokens'] / 1000)}k", width - len(tail)), SUB)
         else:
-            cv.put(x, y, cut("контекст —" if name else "", width - len(tail)), DIM)
+            cv.put(x, y, cut("context —" if name else "", width - len(tail)), DIM)
         if tail and width > len(tail) + 8:
             cv.put(x + width - len(extra), y, extra, DIM)
 
@@ -643,14 +643,14 @@ class View:
         self.draw_ctx(cv, x + 2, y + 4, inner, first, f"⇡{sent} ⇣{got}")
 
     def draw_feed(self, cv, w, fy, h, now):
-        title, hint = " сообщения ", " ↑↓ · Enter · q "
+        title, hint = " messages ", " ↑↓ · Enter · q "
         cv.put(0, fy, "──" + title + "─" * max(0, w - len(title) - len(hint) - 2) + hint, FAINT)
         cv.put(2, fy, title, SUB, True)
         rows, ev = h - fy - 1, self.feed.events
         if rows <= 0:
             return
         if not ev:
-            cv.put(2, fy + 1, "пока тихо: сообщения команды появятся здесь", DIM)
+            cv.put(2, fy + 1, "all quiet: team messages will show up here", DIM)
             return
         per = 2 if w < 70 else 1  # narrow pane: the text goes on its own line
         cap = max(1, rows // per)
@@ -703,7 +703,7 @@ class View:
         for r, line in enumerate(lines[self.mscroll:self.mscroll + room]):
             cv.put(x0 + 2, y0 + 3 + r, line, TEXT)
         more = len(lines) - self.mscroll - room
-        cv.put(x0 + 2, y0 + mh - 2, (f"↓ ещё {more} строк · " if more > 0 else "") + "Esc закрыть", DIM)
+        cv.put(x0 + 2, y0 + mh - 2, (f"↓ {more} more lines · " if more > 0 else "") + "Esc to close", DIM)
 
 
 # ── terminal ──────────────────────────────────────────────────────────────────────────────────────────
@@ -781,9 +781,9 @@ def open_pane(team):
 def selftest():
     import tempfile
     global TEAMS, LOGS, WINDOWS
-    cmd = ("herdr agent prompt pay-web '[от pay-lead] it'\\''s ok; (really)' && "
-           "/opt/homebrew/bin/herdr agent prompt pay-bff \"[от pay-lead] два\nстроки\" --wait --timeout 1000")
-    assert prompts(cmd) == [("pay-web", "it's ok; (really)"), ("pay-bff", "два\nстроки")], prompts(cmd)
+    cmd = ("herdr agent prompt pay-web '[from pay-lead] it'\\''s ok; (really)' && "
+           "/opt/homebrew/bin/herdr agent prompt pay-bff \"[from pay-lead] two\nlines\" --wait --timeout 1000")
+    assert prompts(cmd) == [("pay-web", "it's ok; (really)"), ("pay-bff", "two\nlines")], prompts(cmd)
     assert prompts("herdr agent wait pay-web --until idle; herdr pane run w1:p2 'ls'") == []
     assert prompts("echo 'herdr agent prompt x y'") == []
     assert prompts("herdr agent prompt 'unterminated") == []
@@ -799,16 +799,16 @@ def selftest():
             os.makedirs(os.path.join(TEAMS, "t"), exist_ok=True)
             open(os.path.join(TEAMS, "t", n + ".md"), "w").close()
         assert members("t") == ["t-lead", "t-a", "t-b"] and team_of("t-a") == "t" and team_of("solo") is None
-        hook = {"tool_input": {"command": "herdr agent prompt t-a '[от t-lead] привет' && herdr agent prompt x 'no'"}}
+        hook = {"tool_input": {"command": "herdr agent prompt t-a '[from t-lead] hello' && herdr agent prompt x 'no'"}}
         log_hook("t-lead", hook)
         log_hook("t-lead", hook)  # retried after agent_blocked: one message
         log_hook("solo", {"tool_input": {"command": "herdr agent prompt t-a 'hi'"}})
         v = View("t", poll_agents=False)
-        assert [(e["from"], e["to"], e["text"]) for e in v.feed.events] == [("t-lead", "t-a", "привет")], v.feed.events
-        v.agents.by_name = {"t-lead": {"agent_status": "working", "terminal_title_stripped": "✳ задача"},
+        assert [(e["from"], e["to"], e["text"]) for e in v.feed.events] == [("t-lead", "t-a", "hello")], v.feed.events
+        v.agents.by_name = {"t-lead": {"agent_status": "working", "terminal_title_stripped": "✳ task"},
                             "t-a": {"agent_status": "blocked", "tokens": {"subagents": "◐ Explore ×2"}}}
         v.agents.status = {"t-lead": {"branch": "BP-1-feature", "ctx": 87}, "t-a": {"branch": None, "tokens": 101234}}
-        log_hook("t-a", {"tool_input": {"command": "herdr agent prompt t-b 'ответ'"}})
+        log_hook("t-a", {"tool_input": {"command": "herdr agent prompt t-b 'reply'"}})
         now = time.time()
         for size in ((80, 40), (164, 56), (40, 14), (20, 9)):
             for dt in (0, 0.7, 1.6, 3.0, 5.0):
@@ -825,11 +825,11 @@ def selftest():
         with open(os.path.join(TEAMS, "u", "team.tsv"), "w") as f:
             f.write("u-boss\t/p\trole\nu-web\t/q\trole\n")
         assert members("u") == ["u-boss", "u-web"]
-        log_hook("t-lead", {"tool_input": {"command": "herdr agent prompt u-boss '[от t-lead] сделай'"}})
+        log_hook("t-lead", {"tool_input": {"command": "herdr agent prompt u-boss '[from t-lead] do it'"}})
         mine, theirs = View("t", poll_agents=False), View("u", poll_agents=False)
         assert mine.guests == {"@u": ["u-boss"]} and theirs.guests == {"@t": ["t-lead"]}, (mine.guests, theirs.guests)
-        assert theirs.feed.events[-1]["text"] == "сделай" and theirs.feed.events[-1]["from_team"] == "t"
-        log_hook("t-a", {"tool_input": {"command": "herdr agent prompt u-boss 'ещё'"}})
+        assert theirs.feed.events[-1]["text"] == "do it" and theirs.feed.events[-1]["from_team"] == "t"
+        log_hook("t-a", {"tool_input": {"command": "herdr agent prompt u-boss 'more'"}})
         for size in ((80, 40), (164, 56), (40, 14)):
             for dt in (0, 0.7, 1.6, 3.0):
                 assert theirs.render(*size, now + dt) and mine.render(*size, now + dt)
@@ -839,11 +839,11 @@ def selftest():
         open(os.path.join(TEAMS, "v", "v-x.md"), "w").close()
         with open(log_path("t"), "a") as f:
             f.write(json.dumps({"ts": now - 2 * GUEST_TTL, "from": "v-x", "to": "t-lead", "from_team": "v",
-                                "to_team": "t", "text": "давно"}) + "\n")
+                                "to_team": "t", "text": "long ago"}) + "\n")
         old = View("t", poll_agents=False)
         assert set(old.guests) == {"@u", "@v"} and set(old.layout(80, 2, 30, now)) == {"t-lead", "t-a", "t-b", "@u"}
-        assert old.render(80, 40, now) and old.feed.events[-1]["text"] == "давно"
-        log_hook("v-x", {"tool_input": {"command": "herdr agent prompt t-lead 'снова'"}})
+        assert old.render(80, 40, now) and old.feed.events[-1]["text"] == "long ago"
+        log_hook("v-x", {"tool_input": {"command": "herdr agent prompt t-lead 'again'"}})
         assert old.render(80, 40, time.time()) and "@v" in old.layout(80, 2, 30, time.time())
         # the statusLine: percent from Claude Code, or computed from the current usage; state file only on change
         import contextlib

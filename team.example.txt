@@ -1,6 +1,6 @@
-# Команда для herdr-team: имя агента, путь к проекту, за что отвечает проект.
-# Участников сколько угодно, по одному на строку. Первая строка — lead: через него команда общается с другими командами.
-web     ~/shop/web     Next.js-фронтенд: страницы, компоненты, вызовы API
-bff     ~/shop/bff     BFF на Node.js: HTTP API, которым пользуется фронтенд
-orders  ~/shop/orders  Сервис заказов: хранение заказов и их API для bff
-mobile  ~/shop/mobile  Приложение на React Native, ходит в тот же bff
+# A team for herdr-team: agent name, project path, what the project is responsible for.
+# Any number of members, one per line. The first line is the lead: the team talks to other teams through it.
+web     ~/shop/web     Next.js frontend: pages, components, API calls
+bff     ~/shop/bff     Node.js BFF: the HTTP API the frontend uses
+orders  ~/shop/orders  Orders service: order storage and its API for bff
+mobile  ~/shop/mobile  React Native app, talks to the same bff

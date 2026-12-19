@@ -129,10 +129,10 @@ const log = (dir, team) => {
   });
 };
 
-test("messages between teammates go to the team log for the graph, without the [от X] prefix", () => {
+test("messages between teammates go to the team log for the graph, without the [from X] prefix", () => {
   const { dir, bash } = setup();
   teams(dir, { demo: ["lead", "helper"] });
-  bash("w1:p1", "herdr agent prompt helper '[от lead] it'\\''s line one\nline two' --wait");
+  bash("w1:p1", "herdr agent prompt helper '[from lead] it'\\''s line one\nline two' --wait");
   bash("w2:p1", "herdr agent prompt helper hi"); // an agent outside any team: not logged
   bash("w1:p1", "herdr pane read w1:p2"); // not a message
   assert.deepStrictEqual(log(dir, "demo"), [
@@ -143,8 +143,8 @@ test("messages between teammates go to the team log for the graph, without the [
 test("a message to another team goes to the logs of both teams", () => {
   const { dir, bash } = setup();
   teams(dir, { shop: ["lead"], ops: ["helper"] });
-  bash("w1:p1", 'herdr agent prompt helper "[от lead] нужна база"');
-  const e = { from: "lead", to: "helper", from_team: "shop", to_team: "ops", text: "нужна база" };
+  bash("w1:p1", 'herdr agent prompt helper "[from lead] need a database"');
+  const e = { from: "lead", to: "helper", from_team: "shop", to_team: "ops", text: "need a database" };
   assert.deepStrictEqual(log(dir, "shop"), [e]);
   assert.deepStrictEqual(log(dir, "ops"), [e]);
 });

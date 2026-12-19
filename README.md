@@ -1,12 +1,10 @@
 # herdr-team
 
-**Русский** · [English](README.en.md)
+A team of Claude Code agents in [herdr](https://herdr.dev), one agent per project. The agents know about each other and forward a task to the project's owner on their own. They split shared work: each agent does its own part and hands off the rest with context. These are separate Claude Code agents, not subagents: the team has one workspace, and each agent has its own tab in it.
 
-Команда агентов Claude Code в [herdr](https://herdr.dev): по агенту на проект. Агенты знают друг о друге и сами пересылают задачу владельцу проекта. Общую работу они делят: каждый делает свою часть и передаёт остальное с контекстом. Это отдельные агенты Claude Code, а не сабагенты: у команды один workspace, у каждого агента в нём своя вкладка.
+You can have several teams. The first member in a team file is its lead: only the lead talks to other teams, through their leads.
 
-Команд может быть несколько. Первый участник в файле команды — её lead: только он общается с другими командами, через их lead'ов.
-
-Граф команды справа от lead'а показывает, кто кому что пишет, внутри команды и с другими командами. В боковой панели herdr под каждым агентом видно, кому он писал, кто писал ему и какие сабагенты у него сейчас работают. Примерно так:
+The team graph, to the right of the lead, shows who messages whom, inside the team and with other teams. In the herdr sidebar, under each agent, you can see whom it messaged, who messaged it and which subagents it is running right now. Roughly like this:
 
 ```
 ● shop · web · web
@@ -14,28 +12,28 @@
   → bff, orders · ← bff
 ```
 
-## Что нужно
+## Requirements
 
-- herdr 0.9.3 или новее
+- herdr 0.9.3 or newer
 - Claude Code
 - jq
-- Python 3, для графа команды
-- Node.js, только для тестов
+- Python 3, for the team graph
+- Node.js, only for the tests
 
-## Установка
+## Installation
 
 ```bash
 ./install.sh
 ```
 
-Скрипт:
-- копирует хук `agent-graph.sh` и граф команды `agent-graph.py` в `~/.claude/hooks/`;
-- подключает его в `~/.claude/settings.json` на события `PreToolUse` (Bash), `SubagentStart` и `SubagentStop`, сохранив копию файла;
-- добавляет строки в боковую панель herdr (`~/.config/herdr/config.toml`) и перечитывает конфиг.
+The script:
+- copies the `agent-graph.sh` hook and the `agent-graph.py` team graph to `~/.claude/hooks/`;
+- registers the hook in `~/.claude/settings.json` for the `PreToolUse` (Bash), `SubagentStart` and `SubagentStop` events, keeping a backup of the file;
+- adds rows to the herdr sidebar (`~/.config/herdr/config.toml`) and reloads the config.
 
-Повторный запуск ничего не дублирует. Агенты, запущенные до установки, начнут показывать связи после перезапуска.
+Running it again duplicates nothing. Agents started before the installation show their links after a restart.
 
-Если в `config.toml` уже есть свой `[ui.sidebar.agents]`, скрипт его не трогает. Добавь строки вручную:
+If `config.toml` already has its own `[ui.sidebar.agents]`, the script leaves it alone. Add the rows by hand:
 
 ```toml
 [ui.sidebar.agents]
@@ -48,57 +46,57 @@ rows = [
 ]
 ```
 
-Вариант только для агентов Claude, с цветной веткой: [examples/herdr-config.toml](examples/herdr-config.toml).
+A variant for Claude agents only, with a colored branch: [examples/herdr-config.toml](examples/herdr-config.toml).
 
-## Команда агентов
+## Agent team
 
-Опиши команду в файле, по участнику на строку: имя агента, путь к проекту, за что отвечает проект. Первая строка — lead команды. Участников может быть сколько угодно, пример — [team.example.txt](team.example.txt):
+Describe the team in a file, one member per line: agent name, project path, what the project is responsible for. The first line is the team lead. A team can have any number of members, see [team.example.txt](team.example.txt):
 
 ```
-web     ~/shop/web     Next.js-фронтенд: страницы, компоненты, вызовы API
-bff     ~/shop/bff     BFF на Node.js: HTTP API, которым пользуется фронтенд
-orders  ~/shop/orders  Сервис заказов: хранение заказов и их API для bff
+web     ~/shop/web     Next.js frontend: pages, components, API calls
+bff     ~/shop/bff     Node.js BFF: the HTTP API the frontend uses
+orders  ~/shop/orders  Orders service: order storage and its API for bff
 ```
 
-Запусти:
+Run:
 
 ```bash
 ./herdr-team shop.txt
 ```
 
-Команда получает один workspace с именем файла команды (`shop`), а каждый участник — вкладку в нём с агентом Claude Code. Вкладка называется по имени агента, панель — по папке проекта, поэтому в боковой панели видно, кто где работает: `shop · web · web`. Workspace ищется по имени, так что повторный запуск добавляет недостающих участников в тот же workspace. Уже запущенных участников скрипт не трогает. Дальше пиши любому агенту: он сам решит, чья это задача.
+The team gets one workspace named after the team file (`shop`), and each member gets a tab in it with a Claude Code agent. The tab is named after the agent and the pane after the project folder, so the sidebar shows who works where: `shop · web · web`. The workspace is looked up by name, so running the script again adds missing members to the same workspace. Members that are already running are left alone. From then on, write to any agent: it decides on its own whose task it is.
 
-### Как агенты договариваются
+### How agents coordinate
 
-Каждый агент получает в системный промпт состав команды и правила (полный текст — в [herdr-team](herdr-team)):
+Each agent gets the team roster and the rules in its system prompt (full text in [herdr-team](herdr-team)):
 
-1. Перед каждой задачей агент решает, чей это проект. Чужую задачу он пересылает владельцу дословно.
-2. Задачу на несколько проектов агент делит. Он делает свою часть, а остальное раздаёт владельцам: контракт (эндпоинты, поля, примеры), пути к файлам и что нужно от каждого. Если его часть зависит от чужой, он сначала просит её.
-3. Чужой проект агент только читает. Менять его может только агент-владелец, и сабагентам такую работу не поручают.
-4. Если агент поменял API, общие типы или переменные окружения, он сразу сообщает тем, кого это касается.
-5. Результат агент отправляет одним сообщением тому, кто его ждёт. На отчёты и подтверждения он не отвечает, чтобы агенты не зациклились.
-6. С другими командами общается только lead, через их lead'ов. Остальные участники передают такие задачи своему lead'у.
+1. Before each task, the agent decides whose project it belongs to. It forwards another project's task to its owner word for word.
+2. The agent splits a task that spans several projects. It does its own part and hands the rest to the owners: the contract (endpoints, fields, examples), file paths and what is needed from each of them. If its part depends on someone else's, it asks for that part first.
+3. An agent only reads other projects. Only the owning agent may change a project, and such work is never delegated to subagents.
+4. If an agent changed an API, shared types or environment variables, it immediately tells those affected.
+5. The agent sends the result in one message to whoever is waiting for it. It does not reply to reports and acknowledgements, so that agents don't loop.
+6. Only the lead talks to other teams, through their leads. Other members pass such tasks to their lead.
 
-Агенты пишут друг другу командой `herdr agent prompt <имя> "[от web] …"`. Сообщение дойдёт, даже если получатель занят. Префикс `[от X]` отличает сообщение агента от твоего.
+Agents write to each other with `herdr agent prompt <name> "[from web] …"`. The message arrives even if the recipient is busy. The `[from X]` prefix tells an agent's message apart from yours.
 
-Пример из проверки с тремя агентами. Агенту `web` дали задачу «Покажи на карточке пользователя, сколько у него заказов»:
-1. `web` вывел число заказов на карточке и раздал остальное. Агенту `orders` он поручил эндпоинт `GET /orders?userId=` и указал, что результата ждёт `bff`. Агенту `bff` — поле `orderCount`.
-2. `orders` сделал эндпоинт и написал `bff`.
-3. `bff` добавил поле и ответил `web`.
+An example from a test run with three agents. Agent `web` was given the task "Show on the user card how many orders the user has":
+1. `web` showed the order count on the card and handed out the rest. It asked `orders` for a `GET /orders?userId=` endpoint and said that `bff` was waiting for the result. It asked `bff` for an `orderCount` field.
+2. `orders` built the endpoint and wrote to `bff`.
+3. `bff` added the field and replied to `web`.
 
-Всё заняло около минуты, и каждый агент менял только свой проект.
+It all took about a minute, and each agent changed only its own project.
 
-### Разрешения
+### Permissions
 
-Каждому агенту разрешено без подтверждения писать только участникам своей команды: `Bash(herdr agent prompt <имя>:*)` и `Bash(herdr agent wait <имя>:*)`. Lead'у также разрешено писать lead'ам других команд и смотреть список команд (`herdr-team --teams`). Разрешение передаётся через `--settings` и действует только на агентов команды. Глобальные настройки не меняются. Без этого разрешения Claude Code спрашивает подтверждение на каждое сообщение, а в auto mode блокирует их.
+Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. The lead may also write to the leads of other teams and list the teams (`herdr-team --teams`). The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
 
-> ⚠️ Агент выполняет сообщения напарников без твоего подтверждения. Вредная инструкция, попавшая в одного агента (например, со страницы в интернете), может уйти к другим.
+> ⚠️ An agent carries out its teammates' messages without your confirmation. A harmful instruction that reaches one agent (for example, from a web page) can spread to the others.
 
-### Файлы и перезапуск
+### Files and restarting
 
-Правила лежат в `~/.local/state/herdr-team/<команда>/<имя>.md`, разрешения — в `<имя>.settings.json` рядом, состав команды — в `team.tsv` (по нему другие команды узнают о ней). Имя команды — имя файла команды без `.txt`. Журнал сообщений для графа — `~/.local/state/herdr-agent-graph/team-<команда>.jsonl`.
+The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the permissions in `<name>.settings.json` next to it, and the team roster in `team.tsv` (other teams learn about this team from it). The team name is the team file name without `.txt`. The message log for the graph is `~/.local/state/herdr-agent-graph/team-<team>.jsonl`.
 
-Чтобы перезапустить агента с сохранением разговора, выйди из него (`/exit`) и в той же панели запусти:
+To restart an agent and keep its conversation, exit it (`/exit`) and run in the same pane:
 
 ```bash
 herdr agent start web --kind claude --pane "$HERDR_PANE_ID" -- --resume <id> \
@@ -106,37 +104,37 @@ herdr agent start web --kind claude --pane "$HERDR_PANE_ID" -- --resume <id> \
   --settings ~/.local/state/herdr-team/shop/web.settings.json
 ```
 
-Без `--settings` пропадут разрешения. Без файла правил агент забудет их после сжатия контекста.
+Without `--settings` the permissions are lost. Without the rules file, the agent forgets the rules after context compaction.
 
-### Ограничения
+### Limitations
 
-- Состав команды агент получает при запуске. Если добавить участника, новый агент будет знать всех, а уже запущенные о нём не узнают. Чтобы они узнали, закрой их и запусти `herdr-team` заново: агенты начнут с чистого контекста.
-- Имена агентов в herdr общие для всех команд: два агента `web` в разных командах конфликтуют.
-- Когда стартует новая команда, lead'ам уже запущенных команд дописывается разрешение писать её lead'у. В проверке уже запущенный lead ответил новой команде без перезапуска. Список команд у них в промпте устаревает, свежий они берут из `herdr-team --teams`.
-- Правила (в том числе правило 6) агент получает при запуске. Повторный `herdr-team` обновляет файлы, но уже запущенные агенты увидят новые правила только после перезапуска (см. «Файлы и перезапуск»).
+- An agent gets the team roster at startup. If you add a member, the new agent knows everyone, but the agents already running don't learn about it. To let them know, close them and run `herdr-team` again: the agents start with a clean context.
+- Agent names in herdr are shared by all teams: two `web` agents in different teams conflict.
+- When a new team starts, the leads of teams already running get permission to write to its lead. In testing, a lead that was already running replied to the new team without a restart. The team list in their prompt goes stale; they get a fresh one from `herdr-team --teams`.
+- An agent gets the rules (rule 6 included) at startup. Running `herdr-team` again updates the files, but agents already running see the new rules only after a restart (see [Files and restarting](#files-and-restarting)).
 
-## Несколько команд
+## Multiple teams
 
-Запусти каждую команду своим файлом, в любом порядке:
+Start each team with its own file, in any order:
 
 ```bash
 herdr-team payments.txt
 herdr-team app-shell.txt
 ```
 
-Lead каждой команды получает в промпт список остальных команд с их lead'ами и участниками и правило:
+Each team's lead gets in its prompt the list of the other teams with their leads and members, and this rule:
 
-> Задачу или вопрос для другой команды отправляй её lead'у и назови, кто ждёт результата; её участникам напрямую не пиши. Задачу от lead'а другой команды выполняй по этим же правилам: раздай своим и ответь ему одним сообщением.
+> Send a task or question for another team to that team's lead and say who is waiting for the result; don't write to its members directly. Carry out a task from another team's lead by these same rules: hand it out to your members and reply to that lead in one message.
 
-Остальным участникам сказано передавать такие задачи своему lead'у. Так между командами ходят только lead'ы, а правило 5 не даёт им зациклиться. Свежий список команд:
+The other members are told to pass such tasks to their lead. This way only leads talk between teams, and rule 5 keeps them from looping. The current list of teams:
 
 ```bash
 herdr-team --teams
 ```
 
-## Граф команды
+## Team graph
 
-Когда `herdr-team` запускает lead'а, справа от него открывается граф команды. Открыть его вручную, из панели lead'а:
+When `herdr-team` starts a lead, the team graph opens to its right. To open it by hand, from the lead's pane:
 
 ```bash
 python3 ~/.claude/hooks/agent-graph.py open --team payments
@@ -145,46 +143,48 @@ python3 ~/.claude/hooks/agent-graph.py open --team payments
 ```
  ◆ herdr · payments                                   11:04:11
                       ╭──────────────────────────────╮
-                      │ pay-lead          работает ⠦ │
-                      │ запуск dev-окружения         │
+                      │ pay-lead           working ⠦ │
+                      │ starting dev environment     │
                       │ ⇡3 ⇣2                        │
                       ╰──────────────────────────────╯   ╭─ ◇ app-shell ─────────╮
-                     ⡰⠁   «Сделай роут /payments…» ●∙∙∙  │ shell-lead          ✓ │
-                   ⡰⠁                    ⠑⢄              │ ⇡1 ⇣1  другая команда │
+                     ⡰⠁   "Add a /payments route…" ●∙∙∙  │ shell-lead          ✓ │
+                   ⡰⠁                    ⠑⢄              │ ⇡1 ⇣1    another team │
    ╭───────────────────────╮        ╭───────────────────────╮
-   │ pay-bff      готово ✓ │        │ pay-web    работает ⠼ │
+   │ pay-bff        done ✓ │        │ pay-web     working ⠼ │
    ╰───────────────────────╯        ╰───────────────────────╯
- ── сообщения ──────────────────────────────────────── ↑↓ · Enter · q
- 11:03:34  pay-lead ━▶ shell-lead  Сделай роут /payments…
+ ── messages ───────────────────────────────────────── ↑↓ · Enter · q
+ 11:03:34  pay-lead ━▶ shell-lead  Add a /payments route…
 ```
 
-- Узлы — участники команды, lead сверху. Другая команда, с которой было общение, — один узел с её именем сбоку; в графе той команды так же видна эта. Через час без сообщений узел другой команды пропадает (её сообщения остаются в ленте) и возвращается со следующим сообщением.
-- Состояние агента: спиннер и переливающаяся рамка — работает, мигает красным — ждёт решения, ✓ — готово, ○ — свободен, пунктир — не запущен.
-- Под задачей агента — его ветка (`⎇ main`) и полоска заполненности контекста (`▰▰▰▱▱ 52%`: зелёная, жёлтая, оранжевая, красная к 90%). Процент даёт status line, которую `herdr-team` прописывает каждому агенту команды; пока она не заработала (агент запущен до этого), граф берёт ветку из git, а размер контекста из transcript и делит его на окно модели, которое любая status line уже сообщила (`~/.local/state/herdr-agent-graph/windows.json`): `≈28%`. Окно ещё не известно — показывает токены (`контекст ≈101k`). Status line агента показывает то же: `⎇ main · ◑ 52% · Opus`.
-- Каждое сообщение летит точкой от отправителя к получателю, с первыми словами текста; связь ярче, чем чаще по ней пишут.
-- Внизу лента сообщений: `↑↓` выбрать, `Enter` прочитать целиком, `Esc` назад, `q` выйти.
+In this example, `pay-lead` is starting the dev environment and has asked `shell-lead` to "Add a /payments route…".
 
-Сообщения пишет в журнал тот же хук, только между агентами команд herdr-team. Сообщение в другую команду попадает в журналы обеих команд. Хук пишет попытку отправки, поэтому повтор того же текста в течение 90 секунд граф считает одним сообщением.
+- Nodes are the team's members, with the lead on top. Another team this team has talked to is a single node with that team's name, off to the side; the other team's graph shows this team the same way. After an hour without messages, the other team's node disappears (its messages stay in the feed) and comes back with the next message.
+- Agent state: a spinner and a shimmering border mean `working`, blinking red means waiting for a decision (`needs input`), ✓ means `done`, ○ means `idle`, a dashed border means `not running`.
+- Under the agent's task are its branch (`⎇ main`) and a bar showing how full its context is (`▰▰▰▱▱ 52%`: green, yellow, orange, red near 90%). The percentage comes from the status line that `herdr-team` sets up for each agent of the team. Until that status line is working (the agent was started before it), the graph takes the branch from git and the context size from the transcript, divided by the model's window as already reported by any status line (`~/.local/state/herdr-agent-graph/windows.json`): `≈28%`. If the window is not known yet, it shows tokens (`context ≈101k`). The agent's status line shows the same: `⎇ main · ◑ 52% · Opus`.
+- Each message travels as a dot from sender to recipient, with the first words of its text; a link gets brighter the more often it is used.
+- At the bottom is the message feed: `↑↓` to select, `Enter` to read in full, `Esc` to go back, `q` to quit.
 
-## Боковая панель
+The same hook writes the messages to the log, only for messages between agents of herdr-team teams. A message to another team goes into the logs of both teams. The hook logs the send attempt, so the graph counts the same text repeated within 90 seconds as one message.
 
-Хук `agent-graph.sh` пишет три значения в метаданные панели herdr, а строки `rows` показывают их под агентом:
+## Sidebar
 
-| Строка | Что значит |
+The `agent-graph.sh` hook writes three values to the herdr pane metadata, and the `rows` lines show them under the agent:
+
+| Row | Meaning |
 |---|---|
-| `⎇ main` · `◑ 52%` | ветка, в которой работает агент команды, и заполненность его контекста (из status line, см. «Граф команды») |
-| `◐ Explore ×2, Plan` | сабагенты, которые сейчас работают у агента |
-| `→ bff, orders` | кому агент писал через herdr за последний час |
-| `← web` | кто писал ему |
+| `⎇ main` · `◑ 52%` | the branch the team agent works in and how full its context is (from the status line, see [Team graph](#team-graph)) |
+| `◐ Explore ×2, Plan` | subagents currently running under the agent |
+| `→ bff, orders` | whom the agent wrote to via herdr in the last hour |
+| `← web` | who wrote to it |
 
-Связь засчитывается, когда агент обращается к другому агенту или его панели: `herdr agent prompt`, `herdr pane send-text`, `send-keys`, `read`, `run`. Значения живут час и пропадают при перезапуске сервера herdr. Строки видны в развёрнутой боковой панели.
+A link counts when an agent addresses another agent or its pane: `herdr agent prompt`, `herdr pane send-text`, `send-keys`, `read`, `run`. The values last an hour and are cleared when the herdr server restarts. The rows are visible in the expanded sidebar.
 
-Ограничения хука:
-- Стрелка ставится до выполнения команды, поэтому заблокированная отправка тоже её даёт.
-- Строка обрезается до 80 символов.
-- Если два хука одновременно обновляют одну панель, одна запись может потеряться.
+Hook limitations:
+- The arrow is set before the command runs, so a blocked send also produces it.
+- A row is cut to 80 characters.
+- If two hooks update the same pane at the same time, one write can be lost.
 
-## Тесты
+## Tests
 
 ```bash
 node --test
