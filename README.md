@@ -118,7 +118,7 @@ Without `--settings` the permissions are lost. Without the rules file, the agent
 Start each team with its own file, in any order:
 
 ```bash
-herdr-team payments.txt
+herdr-team docs.txt
 herdr-team app-shell.txt
 ```
 
@@ -137,26 +137,26 @@ herdr-team --teams
 When `herdr-team` starts a lead, the team graph opens to its right. To open it by hand, from the lead's pane:
 
 ```bash
-python3 ~/.claude/hooks/agent-graph.py open --team payments
+python3 ~/.claude/hooks/agent-graph.py open --team docs
 ```
 
 ```
- ◆ herdr · payments                                   11:04:11
+ ◆ herdr · docs                                       11:04:11
                       ╭──────────────────────────────╮
-                      │ pay-lead           working ⠦ │
+                      │ doc-lead           working ⠦ │
                       │ starting dev environment     │
                       │ ⇡3 ⇣2                        │
                       ╰──────────────────────────────╯   ╭─ ◇ app-shell ─────────╮
-                     ⡰⠁   "Add a /payments route…" ●∙∙∙  │ shell-lead          ✓ │
+                     ⡰⠁   "Add a /docs route…" ●∙∙∙      │ shell-lead          ✓ │
                    ⡰⠁                    ⠑⢄              │ ⇡1 ⇣1    another team │
    ╭───────────────────────╮        ╭───────────────────────╮
-   │ pay-bff        done ✓ │        │ pay-web     working ⠼ │
+   │ doc-bff        done ✓ │        │ doc-web     working ⠼ │
    ╰───────────────────────╯        ╰───────────────────────╯
  ── messages ───────────────────────────────────────── ↑↓ · Enter · q
- 11:03:34  pay-lead ━▶ shell-lead  Add a /payments route…
+ 11:03:34  doc-lead ━▶ shell-lead  Add a /docs route…
 ```
 
-In this example, `pay-lead` is starting the dev environment and has asked `shell-lead` to "Add a /payments route…".
+In this example, `doc-lead` is starting the dev environment and has asked `shell-lead` to "Add a /docs route…".
 
 - Nodes are the team's members, with the lead on top. Another team this team has talked to is a single node with that team's name, off to the side; the other team's graph shows this team the same way. After an hour without messages, the other team's node disappears (its messages stay in the feed) and comes back with the next message.
 - Agent state: a spinner and a shimmering border mean `working`, blinking red means waiting for a decision (`needs input`), ✓ means `done`, ○ means `idle`, a dashed border means `not running`.

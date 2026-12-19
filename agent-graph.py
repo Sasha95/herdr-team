@@ -781,10 +781,10 @@ def open_pane(team):
 def selftest():
     import tempfile
     global TEAMS, LOGS, WINDOWS
-    cmd = ("herdr agent prompt pay-web '[from pay-lead] it'\\''s ok; (really)' && "
-           "/opt/homebrew/bin/herdr agent prompt pay-bff \"[from pay-lead] two\nlines\" --wait --timeout 1000")
-    assert prompts(cmd) == [("pay-web", "it's ok; (really)"), ("pay-bff", "two\nlines")], prompts(cmd)
-    assert prompts("herdr agent wait pay-web --until idle; herdr pane run w1:p2 'ls'") == []
+    cmd = ("herdr agent prompt doc-web '[from doc-lead] it'\\''s ok; (really)' && "
+           "/opt/homebrew/bin/herdr agent prompt doc-bff \"[from doc-lead] two\nlines\" --wait --timeout 1000")
+    assert prompts(cmd) == [("doc-web", "it's ok; (really)"), ("doc-bff", "two\nlines")], prompts(cmd)
+    assert prompts("herdr agent wait doc-web --until idle; herdr pane run w1:p2 'ls'") == []
     assert prompts("echo 'herdr agent prompt x y'") == []
     assert prompts("herdr agent prompt 'unterminated") == []
     assert [ctx_icon(p) for p in (0, 30, 50, 80, 95)] == ["○", "◔", "◑", "◕", "●"]
@@ -807,7 +807,7 @@ def selftest():
         assert [(e["from"], e["to"], e["text"]) for e in v.feed.events] == [("t-lead", "t-a", "hello")], v.feed.events
         v.agents.by_name = {"t-lead": {"agent_status": "working", "terminal_title_stripped": "✳ task"},
                             "t-a": {"agent_status": "blocked", "tokens": {"subagents": "◐ Explore ×2"}}}
-        v.agents.status = {"t-lead": {"branch": "BP-1-feature", "ctx": 87}, "t-a": {"branch": None, "tokens": 101234}}
+        v.agents.status = {"t-lead": {"branch": "feature-x", "ctx": 87}, "t-a": {"branch": None, "tokens": 101234}}
         log_hook("t-a", {"tool_input": {"command": "herdr agent prompt t-b 'reply'"}})
         now = time.time()
         for size in ((80, 40), (164, 56), (40, 14), (20, 9)):
