@@ -781,10 +781,10 @@ def open_pane(team):
 def selftest():
     import tempfile
     global TEAMS, LOGS, WINDOWS
-    cmd = ("herdr agent prompt doc-web '[from doc-lead] it'\\''s ok; (really)' && "
-           "/opt/homebrew/bin/herdr agent prompt doc-bff \"[from doc-lead] two\nlines\" --wait --timeout 1000")
-    assert prompts(cmd) == [("doc-web", "it's ok; (really)"), ("doc-bff", "two\nlines")], prompts(cmd)
-    assert prompts("herdr agent wait doc-web --until idle; herdr pane run w1:p2 'ls'") == []
+    cmd = ("herdr agent prompt search-web '[from search-lead] it'\\''s ok; (really)' && "
+           "/opt/homebrew/bin/herdr agent prompt search-api \"[from search-lead] two\nlines\" --wait --timeout 1000")
+    assert prompts(cmd) == [("search-web", "it's ok; (really)"), ("search-api", "two\nlines")], prompts(cmd)
+    assert prompts("herdr agent wait search-web --until idle; herdr pane run w1:p2 'ls'") == []
     assert prompts("echo 'herdr agent prompt x y'") == []
     assert prompts("herdr agent prompt 'unterminated") == []
     assert [ctx_icon(p) for p in (0, 30, 50, 80, 95)] == ["○", "◔", "◑", "◕", "●"]

@@ -142,10 +142,10 @@ test("messages between teammates go to the team log for the graph, without the [
 
 test("a message to another team goes to the logs of both teams", () => {
   const { dir, bash } = setup();
-  teams(dir, { shop: ["lead"], ops: ["helper"] });
+  teams(dir, { app: ["lead"], ops: ["helper"] });
   bash("w1:p1", 'herdr agent prompt helper "[from lead] need a database"');
-  const e = { from: "lead", to: "helper", from_team: "shop", to_team: "ops", text: "need a database" };
-  assert.deepStrictEqual(log(dir, "shop"), [e]);
+  const e = { from: "lead", to: "helper", from_team: "app", to_team: "ops", text: "need a database" };
+  assert.deepStrictEqual(log(dir, "app"), [e]);
   assert.deepStrictEqual(log(dir, "ops"), [e]);
 });
 

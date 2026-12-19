@@ -5,9 +5,9 @@
 # usage: herdr-team TEAM_FILE    start the team
 #        herdr-team --teams      list the teams started on this machine, lead first
 # TEAM_FILE: one teammate per line, NAME PATH ROLE (# starts a comment), as many as you like, e.g.
-#   web     ~/shop/web     Next.js frontend: pages, components, API calls
-#   bff     ~/shop/bff     Node.js BFF: the HTTP API the frontend uses
-#   orders  ~/shop/orders  Orders service: storage and the orders API
+#   web     ~/app/web     Next.js frontend: pages, components, API calls
+#   api     ~/app/api     Node.js API: the HTTP API the frontend uses
+#   worker  ~/app/worker  Background jobs: queues, scheduled tasks, emails
 # Teammates already running in Herdr are left alone. A lead started here gets the team graph on its right.
 herdr=${HERDR_BIN_PATH:-herdr}
 root="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-team"

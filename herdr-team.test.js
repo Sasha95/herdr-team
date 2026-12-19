@@ -7,7 +7,7 @@ const path = require("node:path");
 
 const self = path.join(__dirname, "herdr-team");
 
-// a throwaway HOME with a fake herdr: "bff" already runs; the first agent start finds the new shell busy;
+// a throwaway HOME with a fake herdr: "api" already runs; the first agent start finds the new shell busy;
 // the team workspace appears once created; a split gives pane w1:p9
 function setup() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-team-"));
@@ -17,9 +17,9 @@ function setup() {
     `#!/bin/sh
 printf '%s\\n' "$*" >> '${home}/calls'
 case "$1 $2" in
-  "api snapshot") echo '{"result":{"snapshot":{"agents":[{"name":"bff","pane_id":"w9:p1"}]}}}' ;;
+  "api snapshot") echo '{"result":{"snapshot":{"agents":[{"name":"api","pane_id":"w9:p1"}]}}}' ;;
   "workspace list")
-    if [ -f '${home}/space' ]; then echo '{"result":{"workspaces":[{"workspace_id":"w0","label":"web"},{"workspace_id":"w1","label":"shop"}]}}'
+    if [ -f '${home}/space' ]; then echo '{"result":{"workspaces":[{"workspace_id":"w0","label":"web"},{"workspace_id":"w1","label":"app"}]}}'
     else echo '{"result":{"workspaces":[{"workspace_id":"w0","label":"web"}]}}'; fi ;;
   "workspace create") touch '${home}/space'; echo '{"result":{"root_pane":{"pane_id":"w1:p1"},"tab":{"tab_id":"w1:t1"}}}' ;;
   "tab create") echo '{"result":{"root_pane":{"pane_id":"w1:p2"}}}' ;;
@@ -46,75 +46,75 @@ esac
   return { home, run, teamFile, state, read, allow };
 }
 
-const shop = "# name path role\nweb  ~/web   Next.js frontend: pages,  components\n\nbff  ~/bff   Node.js BFF\norders ~/orders Orders service\n";
+const app = "# name path role\nweb  ~/web   Next.js frontend: pages,  components\n\napi  ~/api   Node.js API\nworker ~/worker Background jobs\n";
 const may = (...names) => names.flatMap((n) => [`Bash(herdr agent prompt ${n}:*)`, `Bash(herdr agent wait ${n}:*)`]);
 
 test("starts missing teammates with team rules, leaves running ones alone, opens the graph by the lead", () => {
   const { home, run, teamFile, state, read, allow } = setup();
   fs.mkdirSync(path.join(home, ".claude", "hooks"), { recursive: true });
   fs.writeFileSync(path.join(home, ".claude", "hooks", "agent-graph.py"), "");
-  const out = run(teamFile("shop", shop));
+  const out = run(teamFile("app", app));
 
-  const rules = state("shop");
+  const rules = state("app");
   const start = (name, pane) =>
     `agent start ${name} --kind claude --pane ${pane} -- --append-system-prompt-file ${rules}/${name}.md --settings ${rules}/${name}.settings.json`;
-  assert.strictEqual(out, `web: agent_started (w1:p1, ${home}/web)\nbff: already running\norders: agent_started (w1:p2, ${home}/orders)\n`);
+  assert.strictEqual(out, `web: agent_started (w1:p1, ${home}/web)\napi: already running\nworker: agent_started (w1:p2, ${home}/worker)\n`);
   assert.deepStrictEqual(fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n"), [
     "api snapshot",
     "workspace list",
-    `workspace create --cwd ${home}/web --label shop --no-focus`,
+    `workspace create --cwd ${home}/web --label app --no-focus`,
     "tab rename w1:t1 web",
     "pane rename w1:p1 web",
     start("web", "w1:p1"),
     start("web", "w1:p1"),
     "pane split --pane w1:p1 --direction right --no-focus",
-    `pane run w1:p9 python3 '${home}/.claude/hooks/agent-graph.py' --team 'shop'`,
+    `pane run w1:p9 python3 '${home}/.claude/hooks/agent-graph.py' --team 'app'`,
     "api snapshot",
     "api snapshot",
     "workspace list",
-    `tab create --workspace w1 --cwd ${home}/orders --label orders --no-focus`,
-    "pane rename w1:p2 orders",
-    start("orders", "w1:p2"),
+    `tab create --workspace w1 --cwd ${home}/worker --label worker --no-focus`,
+    "pane rename w1:p2 worker",
+    start("worker", "w1:p2"),
   ]);
   // every teammate may message and wait for each of the others; the lead (first line) may also list the teams
-  assert.deepStrictEqual(allow("shop", "web.settings.json"), [...may("bff", "orders"), `Bash(${self} --teams)`]);
-  assert.deepStrictEqual(allow("shop", "orders.settings.json"), may("web", "bff"));
+  assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), `Bash(${self} --teams)`]);
+  assert.deepStrictEqual(allow("app", "worker.settings.json"), may("web", "api"));
   // the graph's status line reports branch and context use of every teammate
   const statusLine = { type: "command", command: `python3 '${home}/.claude/hooks/agent-graph.py' statusline` };
-  assert.deepStrictEqual(JSON.parse(read("shop", "orders.settings.json")).statusLine, statusLine);
-  assert.deepStrictEqual(JSON.parse(read("shop", "web.settings.json")).statusLine, statusLine);
-  assert.strictEqual(read("shop", "team.tsv"), `web\t${home}/web\tNext.js frontend: pages, components\nbff\t${home}/bff\tNode.js BFF\norders\t${home}/orders\tOrders service\n`);
-  const web = read("shop", "web.md");
-  assert.ok(web.startsWith(`You are agent "web" in the Herdr agent team "shop". Your project: ${home}/web — Next.js frontend: pages, components.\n`));
-  assert.ok(web.includes(`\n- "bff": ${home}/bff — Node.js BFF\n- "orders": ${home}/orders — Orders service\n\nTeam rules:`));
+  assert.deepStrictEqual(JSON.parse(read("app", "worker.settings.json")).statusLine, statusLine);
+  assert.deepStrictEqual(JSON.parse(read("app", "web.settings.json")).statusLine, statusLine);
+  assert.strictEqual(read("app", "team.tsv"), `web\t${home}/web\tNext.js frontend: pages, components\napi\t${home}/api\tNode.js API\nworker\t${home}/worker\tBackground jobs\n`);
+  const web = read("app", "web.md");
+  assert.ok(web.startsWith(`You are agent "web" in the Herdr agent team "app". Your project: ${home}/web — Next.js frontend: pages, components.\n`));
+  assert.ok(web.includes(`\n- "api": ${home}/api — Node.js API\n- "worker": ${home}/worker — Background jobs\n\nTeam rules:`));
   assert.ok(!web.includes('- "web"'));
   assert.ok(web.includes('herdr agent prompt <name> "[from web] <text>"'));
-  assert.ok(web.includes("\n6. You are the lead of team \"shop\": only you talk to other Herdr teams."));
+  assert.ok(web.includes("\n6. You are the lead of team \"app\": only you talk to other Herdr teams."));
   assert.ok(web.includes(`\nOther Herdr teams (fresh list: ${self} --teams):\nnone yet\n`));
-  const orders = read("shop", "orders.md");
-  assert.ok(orders.includes(`- "web": ${home}/web — Next.js frontend: pages, components\n- "bff": ${home}/bff — Node.js BFF\n`));
-  assert.ok(orders.includes("\n6. Don't send a task or question for another Herdr team to its members: pass it to your lead \"web\""));
-  assert.ok(!orders.includes("Other Herdr teams"));
+  const worker = read("app", "worker.md");
+  assert.ok(worker.includes(`- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n`));
+  assert.ok(worker.includes("\n6. Don't send a task or question for another Herdr team to its members: pass it to your lead \"web\""));
+  assert.ok(!worker.includes("Other Herdr teams"));
 });
 
 test("a second team: its lead knows the first team, both leads may message each other, members may not", () => {
   const { home, run, teamFile, read, allow } = setup();
-  run(teamFile("shop", shop));
+  run(teamFile("app", app));
   run(teamFile("ops", "boss ~/boss Ops coordinator\ndb ~/db Database\n"));
 
   const boss = read("ops", "boss.md");
-  assert.ok(boss.includes(`\n"shop" — lead "web":\n- "web": ${home}/web — Next.js frontend: pages, components\n- "bff": ${home}/bff — Node.js BFF\n`));
+  assert.ok(boss.includes(`\n"app" — lead "web":\n- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n`));
   assert.ok(!boss.includes("none yet"));
   assert.deepStrictEqual(allow("ops", "boss.settings.json"), [...may("db", "web"), `Bash(${self} --teams)`]);
   assert.deepStrictEqual(allow("ops", "db.settings.json"), may("boss"));
   assert.strictEqual(JSON.parse(read("ops", "db.settings.json")).statusLine, undefined); // no graph installed here
   // the first team's lead got the new lead added, once, even when the second team starts again
   run(teamFile("ops", "boss ~/boss Ops coordinator\ndb ~/db Database\n"));
-  assert.deepStrictEqual(allow("shop", "web.settings.json"), [...may("bff", "orders"), `Bash(${self} --teams)`, ...may("boss")]);
-  assert.deepStrictEqual(allow("shop", "bff.settings.json"), may("web", "orders"));
+  assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), `Bash(${self} --teams)`, ...may("boss")]);
+  assert.deepStrictEqual(allow("app", "api.settings.json"), may("web", "worker"));
   assert.strictEqual(
     run("--teams"),
-    `"ops" — lead "boss":\n- "boss": ${home}/boss — Ops coordinator\n- "db": ${home}/db — Database\n` +
-      `"shop" — lead "web":\n- "web": ${home}/web — Next.js frontend: pages, components\n- "bff": ${home}/bff — Node.js BFF\n- "orders": ${home}/orders — Orders service\n`,
+    `"app" — lead "web":\n- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n- "worker": ${home}/worker — Background jobs\n` +
+      `"ops" — lead "boss":\n- "boss": ${home}/boss — Ops coordinator\n- "db": ${home}/db — Database\n`,
   );
 });

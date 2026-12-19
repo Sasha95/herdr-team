@@ -1,6 +1,6 @@
 # A team for herdr-team: agent name, project path, what the project is responsible for.
 # Any number of members, one per line. The first line is the lead: the team talks to other teams through it.
-web     ~/shop/web     Next.js frontend: pages, components, API calls
-bff     ~/shop/bff     Node.js BFF: the HTTP API the frontend uses
-orders  ~/shop/orders  Orders service: order storage and its API for bff
-mobile  ~/shop/mobile  React Native app, talks to the same bff
+web     ~/app/web     Next.js frontend: pages, components, API calls
+api     ~/app/api     Node.js API: the HTTP API the frontend uses
+worker  ~/app/worker  Background jobs: queues, scheduled tasks, emails
+mobile  ~/app/mobile  React Native app, talks to the same api

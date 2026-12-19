@@ -7,9 +7,9 @@ You can have several teams. The first member in a team file is its lead: only th
 The team graph, to the right of the lead, shows who messages whom, inside the team and with other teams. In the herdr sidebar, under each agent, you can see whom it messaged, who messaged it and which subagents it is running right now. Roughly like this:
 
 ```
-● shop · web · web
+● app · web · web
   claude
-  → bff, orders · ← bff
+  → api, worker · ← api
 ```
 
 ## Requirements
@@ -53,18 +53,18 @@ A variant for Claude agents only, with a colored branch: [examples/herdr-config.
 Describe the team in a file, one member per line: agent name, project path, what the project is responsible for. The first line is the team lead. A team can have any number of members, see [team.example.txt](team.example.txt):
 
 ```
-web     ~/shop/web     Next.js frontend: pages, components, API calls
-bff     ~/shop/bff     Node.js BFF: the HTTP API the frontend uses
-orders  ~/shop/orders  Orders service: order storage and its API for bff
+web     ~/app/web     Next.js frontend: pages, components, API calls
+api     ~/app/api     Node.js API: the HTTP API the frontend uses
+worker  ~/app/worker  Background jobs: queues, scheduled tasks, emails
 ```
 
 Run:
 
 ```bash
-./herdr-team shop.txt
+./herdr-team app.txt
 ```
 
-The team gets one workspace named after the team file (`shop`), and each member gets a tab in it with a Claude Code agent. The tab is named after the agent and the pane after the project folder, so the sidebar shows who works where: `shop · web · web`. The workspace is looked up by name, so running the script again adds missing members to the same workspace. Members that are already running are left alone. From then on, write to any agent: it decides on its own whose task it is.
+The team gets one workspace named after the team file (`app`), and each member gets a tab in it with a Claude Code agent. The tab is named after the agent and the pane after the project folder, so the sidebar shows who works where: `app · web · web`. The workspace is looked up by name, so running the script again adds missing members to the same workspace. Members that are already running are left alone. From then on, write to any agent: it decides on its own whose task it is.
 
 ### How agents coordinate
 
@@ -79,12 +79,12 @@ Each agent gets the team roster and the rules in its system prompt (full text in
 
 Agents write to each other with `herdr agent prompt <name> "[from web] …"`. The message arrives even if the recipient is busy. The `[from X]` prefix tells an agent's message apart from yours.
 
-An example from a test run with three agents. Agent `web` was given the task "Show on the user card how many orders the user has":
-1. `web` showed the order count on the card and handed out the rest. It asked `orders` for a `GET /orders?userId=` endpoint and said that `bff` was waiting for the result. It asked `bff` for an `orderCount` field.
-2. `orders` built the endpoint and wrote to `bff`.
-3. `bff` added the field and replied to `web`.
+An example with three agents. Agent `web` was given the task "Let users export their data to CSV":
+1. `web` added an Export button and handed out the rest. It asked `worker` for a job that builds the CSV file and said that `api` was waiting for the result. It asked `api` for a `POST /exports` endpoint that starts the job.
+2. `worker` added the job and wrote to `api`.
+3. `api` added the endpoint and replied to `web`.
 
-It all took about a minute, and each agent changed only its own project.
+Each agent changes only its own project.
 
 ### Permissions
 
@@ -100,8 +100,8 @@ To restart an agent and keep its conversation, exit it (`/exit`) and run in the 
 
 ```bash
 herdr agent start web --kind claude --pane "$HERDR_PANE_ID" -- --resume <id> \
-  --append-system-prompt-file ~/.local/state/herdr-team/shop/web.md \
-  --settings ~/.local/state/herdr-team/shop/web.settings.json
+  --append-system-prompt-file ~/.local/state/herdr-team/app/web.md \
+  --settings ~/.local/state/herdr-team/app/web.settings.json
 ```
 
 Without `--settings` the permissions are lost. Without the rules file, the agent forgets the rules after context compaction.
@@ -118,8 +118,8 @@ Without `--settings` the permissions are lost. Without the rules file, the agent
 Start each team with its own file, in any order:
 
 ```bash
-herdr-team docs.txt
-herdr-team app-shell.txt
+herdr-team search.txt
+herdr-team shell.txt
 ```
 
 Each team's lead gets in its prompt the list of the other teams with their leads and members, and this rule:
@@ -137,26 +137,26 @@ herdr-team --teams
 When `herdr-team` starts a lead, the team graph opens to its right. To open it by hand, from the lead's pane:
 
 ```bash
-python3 ~/.claude/hooks/agent-graph.py open --team docs
+python3 ~/.claude/hooks/agent-graph.py open --team search
 ```
 
 ```
- ◆ herdr · docs                                       11:04:11
+ ◆ herdr · search                                     11:04:11
                       ╭──────────────────────────────╮
-                      │ doc-lead           working ⠦ │
+                      │ search-lead        working ⠦ │
                       │ starting dev environment     │
                       │ ⇡3 ⇣2                        │
-                      ╰──────────────────────────────╯   ╭─ ◇ app-shell ─────────╮
-                     ⡰⠁   "Add a /docs route…" ●∙∙∙      │ shell-lead          ✓ │
+                      ╰──────────────────────────────╯   ╭─ ◇ shell ─────────────╮
+                     ⡰⠁   "Add a /search route…" ●∙∙∙    │ shell-lead          ✓ │
                    ⡰⠁                    ⠑⢄              │ ⇡1 ⇣1    another team │
    ╭───────────────────────╮        ╭───────────────────────╮
-   │ doc-bff        done ✓ │        │ doc-web     working ⠼ │
+   │ search-api     done ✓ │        │ search-web  working ⠼ │
    ╰───────────────────────╯        ╰───────────────────────╯
  ── messages ───────────────────────────────────────── ↑↓ · Enter · q
- 11:03:34  doc-lead ━▶ shell-lead  Add a /docs route…
+ 11:03:34  search-lead ━▶ shell-lead  Add a /search route…
 ```
 
-In this example, `doc-lead` is starting the dev environment and has asked `shell-lead` to "Add a /docs route…".
+In this example, `search-lead` is starting the dev environment and has asked `shell-lead` to "Add a /search route…".
 
 - Nodes are the team's members, with the lead on top. Another team this team has talked to is a single node with that team's name, off to the side; the other team's graph shows this team the same way. After an hour without messages, the other team's node disappears (its messages stay in the feed) and comes back with the next message.
 - Agent state: a spinner and a shimmering border mean `working`, blinking red means waiting for a decision (`needs input`), ✓ means `done`, ○ means `idle`, a dashed border means `not running`.
@@ -174,7 +174,7 @@ The `agent-graph.sh` hook writes three values to the herdr pane metadata, and th
 |---|---|
 | `⎇ main` · `◑ 52%` | the branch the team agent works in and how full its context is (from the status line, see [Team graph](#team-graph)) |
 | `◐ Explore ×2, Plan` | subagents currently running under the agent |
-| `→ bff, orders` | whom the agent wrote to via herdr in the last hour |
+| `→ api, worker` | whom the agent wrote to via herdr in the last hour |
 | `← web` | who wrote to it |
 
 A link counts when an agent addresses another agent or its pane: `herdr agent prompt`, `herdr pane send-text`, `send-keys`, `read`, `run`. The values last an hour and are cleared when the herdr server restarts. The rows are visible in the expanded sidebar.
