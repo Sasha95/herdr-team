@@ -4,7 +4,9 @@ A team of Claude Code agents in [herdr](https://herdr.dev), one agent per projec
 
 You can have several teams. The first member in a team file is its lead: only the lead talks to other teams, through their leads.
 
-The team graph, to the right of the lead, shows who messages whom, inside the team and with other teams. In the herdr sidebar, under each agent, you can see whom it messaged, who messaged it and which subagents it is running right now. Roughly like this:
+When a member finishes a task, it writes a summary to the team journal and its session is cleared, so old context does not eat your limits. You report a bug to the lead: it finds the task in the journal and hands the fix to the agent who did it.
+
+The team graph, to the right of the lead, shows who waits for whom, inside the team and with other teams. In the herdr sidebar, under each agent, you can see whom it messaged, who messaged it and which subagents it is running right now. Roughly like this:
 
 ```
 ● app · web · web
@@ -76,8 +78,11 @@ Each agent gets the team roster and the rules in its system prompt (full text in
 4. If an agent changed an API, shared types or environment variables, it immediately tells those affected.
 5. The agent sends the result in one message to whoever is waiting for it. It does not reply to reports and acknowledgements, so that agents don't loop.
 6. Only the lead talks to other teams, through their leads. Other members pass such tasks to their lead.
+7. A finished task goes to the team journal, see [Journal and clean sessions](#journal-and-clean-sessions).
+8. Finished work is continued from its journal entry. If that is not enough, or the first fix didn't work, the agent reads the old session instead of guessing.
+9. The lead takes your bug reports, finds the work in the journal and forwards the problem to the agent who did it.
 
-Agents write to each other with `herdr agent prompt <name> "[from web] …"`. The message arrives even if the recipient is busy. The `[from X]` prefix tells an agent's message apart from yours.
+Agents write to each other with `herdr agent prompt <name> "[from web] …"`. The message arrives even if the recipient is busy. The `[from X]` prefix tells an agent's message apart from yours. An agent that waits for an answer writes `[from X, reply needed]`: from this the graph knows who waits for whom.
 
 An example with three agents. Agent `web` was given the task "Let users export their data to CSV":
 1. `web` added an Export button and handed out the rest. It asked `worker` for a job that builds the CSV file and said that `api` was waiting for the result. It asked `api` for a `POST /exports` endpoint that starts the job.
@@ -86,15 +91,41 @@ An example with three agents. Agent `web` was given the task "Let users export t
 
 Each agent changes only its own project.
 
+### Journal and clean sessions
+
+A long session is expensive: Claude Code sends the whole conversation with every request. So a member starts each task with a clean context:
+
+1. The task is done, its result is sent, nothing is left to wait for. The agent records up to ten lines: what was asked, what it did and why, files, contracts, how it was checked, what is left. The entry also keeps the branch and the session ID.
+2. When the turn ends, a `Stop` hook sends `/clear` to the agent. The next session starts with the summary of its previous task.
+3. You find a bug and write to the lead. The lead looks it up in the journal and forwards your words, the summary and the session ID to the agent.
+4. The agent starts from the summary. If it doesn't understand the problem or its fix didn't work, it reads the old session by its ID: the whole conversation in short, or only the parts with a given word. The old context is not loaded back.
+
+The lead's session is not cleared. If you clear it yourself, it starts with the latest ten entries of the journal.
+
+You can read the journal too:
+
+```bash
+herdr-team --journal app            # the latest 20 tasks
+herdr-team --journal app export     # all tasks that mention "export"
+herdr-team --session <id> export    # what the old session says about it
+```
+
+A session is not cleared if:
+- the agent ended its turn without recording a task: it waits for another agent or for you;
+- a new message came after the record, or the agent went on working;
+- a command it started is still running in the background.
+
+Claude Code deletes old sessions, after 30 days by default (`cleanupPeriodDays`). The summary stays in the journal. `--session` opens only sessions from the journals.
+
 ### Permissions
 
-Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. The lead may also write to the leads of other teams and list the teams (`herdr-team --teams`). The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
+Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, read the journal of its team and the sessions named in the journals. The lead may also write to the leads of other teams and list the teams (`herdr-team --teams`). The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
 
 > ⚠️ An agent carries out its teammates' messages without your confirmation. A harmful instruction that reaches one agent (for example, from a web page) can spread to the others.
 
 ### Files and restarting
 
-The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the permissions in `<name>.settings.json` next to it, and the team roster in `team.tsv` (other teams learn about this team from it). The team name is the team file name without `.txt`. The message log for the graph is `~/.local/state/herdr-agent-graph/team-<team>.jsonl`.
+The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the permissions and hooks in `<name>.settings.json` next to it, the journal in `journal.jsonl`, and the team roster in `team.tsv` (other teams learn about this team from it). The team name is the team file name without `.txt`. The message log for the graph is `~/.local/state/herdr-agent-graph/team-<team>.jsonl`.
 
 To restart an agent and keep its conversation, exit it (`/exit`) and run in the same pane:
 
@@ -104,14 +135,16 @@ herdr agent start web --kind claude --pane "$HERDR_PANE_ID" -- --resume <id> \
   --settings ~/.local/state/herdr-team/app/web.settings.json
 ```
 
-Without `--settings` the permissions are lost. Without the rules file, the agent forgets the rules after context compaction.
+Without `--settings` the permissions are lost and the session is no longer cleared. Without the rules file, the agent forgets the rules after context compaction.
 
 ### Limitations
 
 - An agent gets the team roster at startup. If you add a member, the new agent knows everyone, but the agents already running don't learn about it. To let them know, close them and run `herdr-team` again: the agents start with a clean context.
 - Agent names in herdr are shared by all teams: two `web` agents in different teams conflict.
 - When a new team starts, the leads of teams already running get permission to write to its lead. In testing, a lead that was already running replied to the new team without a restart. The team list in their prompt goes stale; they get a fresh one from `herdr-team --teams`.
-- An agent gets the rules (rule 6 included) at startup. Running `herdr-team` again updates the files, but agents already running see the new rules only after a restart (see [Files and restarting](#files-and-restarting)).
+- After an update of herdr-team, run `./install.sh` and restart the agents: those already running don't record tasks and are not cleared.
+- `/clear` is typed into the agent's pane. If you are typing there at that very moment, it is added to your text.
+- An agent gets the rules at startup. Running `herdr-team` again updates the files, but agents already running see the new rules only after a restart (see [Files and restarting](#files-and-restarting)).
 
 ## Multiple teams
 
@@ -141,28 +174,49 @@ python3 ~/.claude/hooks/agent-graph.py open --team search
 ```
 
 ```
- ◆ herdr · search                                     11:04:11
-                      ╭──────────────────────────────╮
-                      │ search-lead        working ⠦ │
-                      │ starting dev environment     │
-                      │ ⇡3 ⇣2                        │
-                      ╰──────────────────────────────╯   ╭─ ◇ shell ─────────────╮
-                     ⡰⠁   "Add a /search route…" ●∙∙∙    │ shell-lead          ✓ │
-                   ⡰⠁                    ⠑⢄              │ ⇡1 ⇣1    another team │
-   ╭───────────────────────╮        ╭───────────────────────╮
-   │ search-api     done ✓ │        │ search-web  working ⠼ │
-   ╰───────────────────────╯        ╰───────────────────────╯
- ── messages ───────────────────────────────────────── ↑↓ · Enter · q
- 11:03:34  search-lead ━▶ shell-lead  Add a /search route…
+ ◆ herdr · app                                                            17:38:06
+                          ╭──────────────────────────────╮
+                          │ web                waiting ◷ │
+                          │ waits for worker · 12m       │
+                          │ ⎇ main                       │
+                          │ ▰▰▰▰▱▱▱▱▱▱ 41%  Σ5.2M  ⇡2 ⇣1 │
+                          ╰──────────────────────────────╯
+                         .                ┊                .
+                     .                   12m                   .
+                 .                        ▼                        .
+ ╭─────────────────────────╮  ╭─────────────────────────╮  ╭─────────────────────────╮
+ │ api           cleared ✓ │  │ worker        waiting ◷ │  │ mobile        working ⠼ │
+ │ Added POST /exports     │  │ waits for mobile · 3m   │┈▶│ Reading the export scr… │
+ │ ⎇ feature/exports       │  │ ⎇ fix/empty-csv         │  │ ⎇ main                  │
+ │ ▱▱▱▱▱▱▱▱▱▱ 4%     Σ3.4M │  │ ▰▰▰▰▰▰▱▱▱▱ 63%    Σ8.1M │  │ ▰▰▱▱▱▱▱▱▱▱ 22%    Σ640k │
+ ╰─────────────────────────╯  ╰─────────────────────────╯  ╰─────────────────────────╯
+ ── messages, ✓ finished tasks ─────────────────────────── click or ↑↓ · Enter · q
+ 16:57:55     api  ✓ done    Added POST /exports Asked by: web, for the CSV export…
+ 17:25:35     web ━▶ worker  The CSV comes out empty, see the journal entry
+ 17:34:35  worker ━▶ mobile  Which columns does the app expect?
 ```
 
-In this example, `search-lead` is starting the dev environment and has asked `shell-lead` to "Add a /search route…".
+In this example, `api` has finished its task and its session is cleared, `web` waits for `worker`, and `worker` waits for `mobile`.
 
 - Nodes are the team's members, with the lead on top. Another team this team has talked to is a single node with that team's name, off to the side; the other team's graph shows this team the same way. After an hour without messages, the other team's node disappears (its messages stay in the feed) and comes back with the next message.
-- Agent state: a spinner and a shimmering border mean `working`, blinking red means waiting for a decision (`needs input`), ✓ means `done`, ○ means `idle`, a dashed border means `not running`.
-- Under the agent's task are its branch (`⎇ main`) and a bar showing how full its context is (`▰▰▰▱▱ 52%`: green, yellow, orange, red near 90%). The percentage comes from the status line that `herdr-team` sets up for each agent of the team. Until that status line is working (the agent was started before it), the graph takes the branch from git and the context size from the transcript, divided by the model's window as already reported by any status line (`~/.local/state/herdr-agent-graph/windows.json`): `≈28%`. If the window is not known yet, it shows tokens (`context ≈101k`). The agent's status line shows the same: `⎇ main · ◑ 52% · Opus`.
-- Each message travels as a dot from sender to recipient, with the first words of its text; a link gets brighter the more often it is used.
-- At the bottom is the message feed: `↑↓` to select, `Enter` to read in full, `Esc` to go back, `q` to quit.
+- The frame has the color of the agent's state:
+
+| State | Color | Meaning |
+|---|---|---|
+| `working` | green, shimmering | works on a task |
+| `needs input` | yellow, blinking | waits for your decision |
+| `waiting` | blue | ended its turn and waits for another agent: below is for whom and since when |
+| `stuck` | red, blinking | waits for over a minute, and nobody it depends on is working: they wait for each other, or the answer was forgotten |
+| `cleared` | teal, ✓ | recorded its task and its session is cleared: below is the first line of the summary |
+| `done` | teal, ✓ | ended its turn, you haven't looked at it yet |
+| `free` | gray, ○ | waits for nobody, you can give it a task (`idle` in herdr) |
+| `not running` | dashed | no such agent in herdr |
+
+- An arrow goes from the agent that waits to the one it waits for, with the time on it. It turns from blue to red over 15 minutes, or at once if the agent is stuck. Two agents that wait for each other have an arrow at both ends.
+- A click on an agent opens the summary of its latest finished task, or its latest message if there is none. A click on a line of the feed opens that line. To select text in this pane, hold Shift (Option in some macOS terminals).
+- Under the agent's task are its branch (`⎇ main`) and a bar showing how full its context is (`▰▰▰▱▱ 52%`: green, yellow, orange, red near 90%). The percentage comes from the status line that `herdr-team` sets up for each agent of the team. Until that status line is working (the agent was started before it), the graph takes the branch from git and the context size from the transcript, divided by the model's window as already reported by any status line (`~/.local/state/herdr-agent-graph/windows.json`): `≈28%`. If the window is not known yet, it shows tokens (`context ≈101k`). `Σ5.2M` is how many tokens the agent has used today in all its sessions of this team, subagents included. Cached input counts in full, though it uses up your limits much more slowly, so compare agents with each other rather than with the limit. The agent's status line shows the same: `⎇ main · ◑ 52% · Opus`.
+- Each message travels as a dot from sender to recipient, with the first words of its text.
+- At the bottom is the feed of messages and finished tasks: `↑↓` or the wheel to select, `Enter` to read in full, `Esc` to go back, `q` to quit.
 
 The same hook writes the messages to the log, only for messages between agents of herdr-team teams. A message to another team goes into the logs of both teams. The hook logs the send attempt, so the graph counts the same text repeated within 90 seconds as one message.
 

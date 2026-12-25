@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live, animated graph of one Herdr agent team: who sends what to whom, inside the team and to other teams.
 
-  agent-graph.py [--team NAME]       view (q quit · ↑↓ pick a message · Enter read it whole · Esc back)
+  agent-graph.py [--team NAME]       view (click an agent or a line, or ↑↓ and Enter, to read it whole · Esc back · q quit)
   agent-graph.py open [--team NAME]  split the calling pane to the right and start the view there
   agent-graph.py log SENDER          hook side: Claude Code PreToolUse JSON on stdin -> team message log
   agent-graph.py statusline          Claude Code statusLine of a teammate: branch and context use -> state file,
@@ -11,6 +11,8 @@
 A team is ~/.local/state/herdr-team/<team>/ (written by herdr-team): <agent>.md per teammate, team.tsv in team order,
 lead first. Only messages between agents that are in herdr-teams are logged, to
 ~/.local/state/herdr-agent-graph/team-<team>.jsonl, by agent-graph.sh; a message across two teams goes to both logs.
+Finished tasks come from the team journal, <team>/journal.jsonl, and the start of each agent's session from
+<team>/<agent>.session.json, both written by herdr-team.
 """
 import glob
 import json
@@ -35,16 +37,21 @@ LOGS = os.path.join(BASE, "herdr-agent-graph")
 HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
 
 FPS, FLY, LABEL_S, FLASH_S, TYPE_S = 15, 1.5, 4.0, 0.8, 1.2
+STUCK_S, LONG_S = 60, 900  # a wait turns red: after a minute if nobody is working on it, else gradually over 15 minutes
 GUEST_TTL = 3600  # another team leaves the graph after an hour without messages; its messages stay in the feed
 TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 TEXT, SUB, DIM, FAINT, WHITE = (205, 214, 244), (166, 173, 200), (127, 132, 156), (69, 71, 90), (245, 245, 250)
 PALETTE = [(203, 166, 247), (148, 226, 213), (137, 180, 250), (250, 179, 135),
            (245, 194, 231), (249, 226, 175), (166, 227, 161), (116, 199, 236)]
 STATUS = {  # icon (None = spinner), label, colour
-    "working": (None, "working", (249, 226, 175)),
-    "blocked": ("⚠", "needs input", (243, 139, 168)),
-    "done": ("✓", "done", (166, 227, 161)),
-    "idle": ("○", "idle", (127, 132, 156)),
+    "working": (None, "working", (166, 227, 161)),
+    "blocked": ("⚠", "needs input", (249, 226, 175)),
+    "done": ("✓", "done", (148, 226, 213)),
+    "idle": ("○", "free", (127, 132, 156)),
+    # Herdr knows only idle and done for an agent that ended its turn; these three are worked out here
+    "waiting": ("◷", "waiting", (137, 180, 250)),
+    "stuck": ("⚠", "stuck", (243, 139, 168)),
+    "cleared": ("✓", "cleared", (148, 226, 213)),
     "unknown": ("?", "unknown", (127, 132, 156)),
     "offline": ("×", "not running", (88, 91, 112)),
 }
@@ -75,13 +82,24 @@ def log_path(team):
     return os.path.join(LOGS, f"team-{team}.jsonl")
 
 
+def session_state(name):
+    """{"ts": start of the agent's session, "cleared": True until its first turn after /clear, "sessions": [ids]} or {}."""
+    try:
+        with open(os.path.join(TEAMS, team_of(name) or "", f"{name}.session.json"), encoding="utf-8") as f:
+            state = json.load(f)
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 OPS = {";", "&", "&&", "|", "||", "(", ")", ";;", "|&"}
 VALUED = {"--timeout", "--until"}
 PREFIX = re.compile(r"^\s*\[from [^\]]*\]\s*")
+ASK = re.compile(r"^\s*\[from [^\]]*\breply needed\]")
 
 
 def prompts(command):
-    """(target, text) of every `herdr agent prompt TARGET TEXT` in a shell command."""
+    """(target, text, needs a reply) of every `herdr agent prompt TARGET TEXT` in a shell command."""
     try:
         lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
         lex.whitespace_split = True
@@ -100,7 +118,7 @@ def prompts(command):
             pos.append(toks[j])
             j += 1
         if len(pos) == 2:
-            found.append((pos[0], PREFIX.sub("", pos[1]).strip()))
+            found.append((pos[0], PREFIX.sub("", pos[1]).strip(), bool(ASK.match(pos[1]))))
     return found
 
 
@@ -112,12 +130,12 @@ def log_hook(sender, hook):
         return
     command = (hook.get("tool_input") or {}).get("command") or ""
     by_team = {}
-    for to, text in prompts(command):
+    for to, text, ask in prompts(command):
         theirs = team_of(to)
         if to == sender or not theirs:
             continue
         line = json.dumps({"ts": round(time.time(), 3), "from": sender, "to": to, "from_team": mine,
-                           "to_team": theirs, "text": text[:4000]}, ensure_ascii=False)
+                           "to_team": theirs, "text": text[:4000], **({"ask": True} if ask else {})}, ensure_ascii=False)
         for team in dict.fromkeys((mine, theirs)):
             by_team.setdefault(team, []).append(line)
     for team, lines in by_team.items():
@@ -230,8 +248,56 @@ def transcript_tokens(session_id):
     return None
 
 
+def short(n):
+    return f"{n / 1e6:.1f}M" if n >= 999500 else f"{n / 1e3:.0f}k" if n >= 1000 else str(n)
+
+
+class Spent:
+    """Tokens the agents have used today, output and cached input included: from the transcripts of their sessions."""
+
+    def __init__(self):
+        self.files = {}  # path -> {"pos", "buf", "seen": {message id: (day, tokens)}}
+
+    def today(self, sessions):
+        day, total = datetime.now().date(), 0
+        for sid in sessions:
+            root = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects", "*", glob.escape(sid))
+            for path in glob.glob(root + ".jsonl") + glob.glob(os.path.join(root, "subagents", "*.jsonl")):
+                total += sum(n for d, n in self.read(path).values() if d == day)
+        return total
+
+    def read(self, path):
+        f = self.files.setdefault(path, {"pos": 0, "buf": b"", "seen": {}})
+        try:
+            if os.path.getsize(path) <= f["pos"]:
+                return f["seen"]
+            with open(path, "rb") as src:
+                src.seek(f["pos"])
+                chunk = src.read()
+                f["pos"] = src.tell()
+        except OSError:
+            return f["seen"]
+        *lines, f["buf"] = (f["buf"] + chunk).split(b"\n")
+        for line in lines:
+            if b'"usage"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+                message, stamp = e["message"], datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00"))
+                used = sum(message["usage"].get(k) or 0 for k in (*TOKENS, "output_tokens"))
+                f["seen"][message["id"]] = (stamp.astimezone().date(), used)  # one answer takes several lines
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+        return f["seen"]
+
+
+def ago(seconds):
+    m = int(max(0, seconds) // 60)
+    return "just now" if m < 1 else f"{m}m" if m < 60 else f"{m // 60}h {m % 60}m" if m < 1440 else f"{m // 1440}d"
+
+
 class Feed:
-    """Tail of the team log, read by byte offset."""
+    """Tail of the team log, or of the team journal, read by byte offset."""
 
     def __init__(self, path):
         self.path, self.pos, self.buf, self.events = path, 0, b"", []
@@ -253,6 +319,8 @@ class Feed:
                 e = json.loads(line.decode("utf-8", "replace"))
             except ValueError:
                 continue
+            if isinstance(e, dict) and "agent" in e:  # a finished task from the journal
+                e = {**e, "from": e["agent"], "to": "journal", "done": True}
             if not isinstance(e, dict) or not {"ts", "from", "to", "text"} <= e.keys():
                 continue
             # the same prompt sent again after agent_blocked is one message
@@ -270,7 +338,8 @@ class Agents(threading.Thread):
 
     def __init__(self):
         super().__init__(daemon=True)
-        self.by_name, self.status, self.slow = {}, {}, {}
+        self.by_name, self.status, self.slow, self.sessions = {}, {}, {}, {}
+        self.spent, self.meter = {}, Spent()
 
     def run(self):
         tick = 0
@@ -281,6 +350,9 @@ class Agents(threading.Thread):
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                 pass
             self.status = {n: self.read_status(n, a, tick % 4 == 0) for n, a in self.by_name.items()}
+            self.sessions = {n: session_state(n) for n in self.by_name}
+            if tick % 4 == 0:
+                self.spent = {n: self.meter.today(s.get("sessions") or []) for n, s in self.sessions.items()}
             tick += 1
             time.sleep(1.5)
 
@@ -395,16 +467,23 @@ class View:
         self.guests = {}  # "@team" -> its agents that talked to this team, in order of appearance
         self.last = {}  # "@team" -> time of its latest message with this team
         self.feed = Feed(log_path(team))
+        self.journal = Feed(os.path.join(TEAMS, team, "journal.jsonl"))
+        self.journal.poll()
         for e in self.feed.poll():  # history: shown in the feed, no packets
             self.place(e)
+        self.items = self.merged()  # the feed on screen: messages and finished tasks by time
         self.agents = Agents()
         if poll_agents:
             self.agents.start()
         self.packets, self.sel, self.top, self.modal, self.mscroll = [], None, 0, False, 0
+        self.boxes, self.rows = {}, []  # what is where on the screen, for clicks: node -> box, (first line, last line, item)
 
     # input
     def key(self, k):
-        ev = self.feed.events
+        ev = self.items
+        if isinstance(k, tuple):
+            self.click(*k)
+            return True
         if self.modal:
             if k in ("\x1b", "\r", "\n", "q"):
                 self.modal = False
@@ -425,6 +504,20 @@ class View:
             self.sel = None
         return True
 
+    def click(self, x, y):
+        """On an agent: its latest finished task, else its latest message. On a line of the feed: that line."""
+        if self.modal:
+            self.modal = False
+            return
+        node = next((n for n, (bx, by, bw, bh) in self.boxes.items() if bx <= x < bx + bw and by <= y < by + bh), None)
+        if node:
+            mine = [i for i, e in enumerate(self.items) if node in (self.node.get(e["from"]), self.node.get(e["to"]))]
+            hit = next((i for i in reversed(mine) if self.items[i].get("done")), mine[-1] if mine else None)
+        else:
+            hit = next((i for first, last, i in self.rows if first <= y <= last), None)
+        if hit is not None:
+            self.sel, self.modal, self.mscroll = hit, True, 0
+
     # state
     def place(self, e):
         """Give an agent of another team a node: one per team; remember when that team last talked."""
@@ -442,17 +535,64 @@ class View:
             self.node[name], self.color[name] = key, self.color[key]
             self.last[key] = max(self.last.get(key, 0), e["ts"])
 
+    def merged(self):
+        return sorted(self.feed.events + self.journal.events, key=lambda e: e["ts"])
+
+    def waits(self):
+        """{agent: [(whom, since), ...]}: who has asked whom ("[from X, reply needed]") and got no answer yet. A question
+        in return is not an answer. Finishing the task or starting a new session ends the wait of the agent itself."""
+        asked, finished, found = {}, {}, {}
+        for e in self.feed.events:
+            if e.get("ask"):
+                asked[(e["from"], e["to"])] = e["ts"]
+            else:
+                asked.pop((e["to"], e["from"]), None)
+        for e in self.journal.events:
+            finished[e["from"]] = e["ts"]
+        for (a, b), ts in asked.items():
+            if ts > max((self.agents.sessions.get(a) or {}).get("ts") or 0, finished.get(a, 0)):
+                found.setdefault(a, []).append((b, ts))
+        return {a: sorted(w, key=lambda x: x[1]) for a, w in found.items()}
+
+    def state(self, name, waits, now):
+        """Key of STATUS: what Herdr says, and for an agent that ended its turn also why it is quiet."""
+        def herdr(n):
+            a = self.agents.by_name.get(n)
+            return (a.get("agent_status") or "unknown") if a else "offline"
+        st = herdr(name)
+        if st not in ("idle", "done"):
+            return st
+        if name in waits:
+            seen, todo = {name}, [b for b, _ in waits[name]]
+            while todo:  # is anybody at the other end of the chain at work, or asking the user?
+                n = todo.pop()
+                if n in seen:
+                    continue
+                seen.add(n)
+                if herdr(n) == "offline":
+                    continue
+                if herdr(n) in ("working", "blocked", "unknown") or n not in self.names:  # another team: can't tell
+                    return "waiting"
+                todo += [b for b, _ in waits.get(n, [])]
+            return "stuck" if now - max(ts for _, ts in waits[name]) > STUCK_S else "waiting"
+        return "cleared" if (self.agents.sessions.get(name) or {}).get("cleared") else st
+
     def tick(self, now):
-        before = len(self.feed.events)
+        picked = self.items[self.sel] if self.sel is not None and self.sel < len(self.items) else None
         new = self.feed.poll()
+        done = self.journal.poll()
+        for e in done:
+            e["_seen"] = now
         for e in new:
             e["_seen"] = now
             self.place(e)
             a, b = self.node[e["from"]], self.node[e["to"]]
             if a != b:
                 self.packets.append({"a": a, "b": b, "t0": now, "text": clean(e["text"])})
-        if self.sel is not None:  # keep the picked message picked when old ones are trimmed
-            self.sel = max(0, self.sel - (before + len(new) - len(self.feed.events)))
+        if new or done:
+            self.items = self.merged()
+            if self.sel is not None:  # keep the picked line picked
+                self.sel = next((i for i, e in enumerate(self.items) if e is picked), 0)
         self.packets = [p for p in self.packets if now - p["t0"] < max(LABEL_S, FLY + FLASH_S)]
 
     def layout(self, w, gy0, gy1, now):
@@ -477,34 +617,46 @@ class View:
         cv = Canvas(w, h)
         graph_h = min(h - 7, max(14, h // 2))
         gy0, gy1 = 2, 2 + graph_h
-        boxes = self.layout(w, gy0, gy1, now)
+        boxes = self.boxes = self.layout(w, gy0, gy1, now)
         center = {n: ((x + bw / 2) * 2, (y + bh / 2) * 4) for n, (x, y, bw, bh) in boxes.items()}
-        ev = self.feed.events
 
+        waits = self.waits()
+        states = {n: self.state(n, waits, now) for n in self.names}
         self.draw_header(cv, w, now)
 
-        # edges: lead to every teammate, plus any pair of nodes that has talked
-        lead = self.names[0]
-        talks = {}
-        for e in ev:
-            a, b = self.node.get(e["from"]), self.node.get(e["to"])
-            if a in boxes and b in boxes and a != b:
-                talks.setdefault(tuple(sorted((a, b))), []).append(e)
-        pairs = {tuple(sorted((lead, n))) for n in self.names[1:]} | set(talks)
+        # links: a faint dotted one from the lead to every teammate, a line that fades out under each message,
+        # and an arrow from an agent that waits to the one it waits for
         spans = {}
-        for a, b in pairs:
-            u0, u1 = spans[(a, b)] = span(center[a], center[b], boxes[a], boxes[b])
-            talk = talks.get((a, b), [])
-            heat = sum(math.exp(-(now - e["ts"]) / 120) for e in talk[-50:])
-            p0, p1 = center[a], center[b]
+
+        def link(a, b, col, step=1):
+            key = tuple(sorted((a, b)))
+            u0, u1 = spans[key] = spans.get(key) or span(center[key[0]], center[key[1]], boxes[key[0]], boxes[key[1]])
+            p0, p1 = center[key[0]], center[key[1]]
             steps = int(math.dist(p0, p1) * (u1 - u0)) + 1
-            if not talk:
-                for s in range(0, steps, 3):  # dotted: nobody has used this link yet
-                    cv.dot(*lerp(p0, p1, u0 + (u1 - u0) * s / steps), FAINT)
-                continue
-            col = mix(mix(FAINT, self.color[self.node[talk[-1]["from"]]], 0.45), WHITE, min(0.5, heat * 0.25))
-            for s in range(steps + 1):
-                cv.dot(*lerp(p0, p1, u0 + (u1 - u0) * s / steps), col)
+            for k in range(0, steps + 1, step):
+                cv.dot(*lerp(p0, p1, u0 + (u1 - u0) * k / steps), col)
+            return (u0, u1) if key[0] == a else (1 - u1, 1 - u0)
+        for n in self.names[1:]:
+            link(self.names[0], n, FAINT, 3)
+        for p in self.packets:
+            if p["a"] in boxes and p["b"] in boxes:
+                link(p["a"], p["b"], mix(mix(FAINT, self.color[p["a"]], 0.6), FAINT, (now - p["t0"]) / LABEL_S))
+        arrows = []
+        for n in self.names:
+            for whom, since in waits.get(n, []) if states[n] in ("waiting", "stuck") else []:
+                to = self.node.get(whom, whom)
+                if to not in boxes or to == n:
+                    continue
+                late = 1 if states[n] == "stuck" else (now - since) / LONG_S
+                col = mix(STATUS["waiting"][2], STATUS["stuck"][2], late)
+                u0, u1 = link(n, to, mix(col, FAINT, 0.25 + 0.2 * math.sin(now * 3)))
+                dx, dy = (center[to][0] - center[n][0]) / 2, (center[to][1] - center[n][1]) / 4
+                head = ("▼" if dy > 0 else "▲") if abs(dy) * 2 >= abs(dx) else ("▶" if dx > 0 else "◀")
+                # the time stands nearer to the one who waits: in a loop both arrows keep their own; none on a short link
+                room = (abs(dx) if head in "▶◀" else abs(dy) * 6) * (u1 - u0)
+                text = ago(now - since)
+                arrows.append((lerp(center[n], center[to], u1), head, lerp(center[n], center[to], u0 + (u1 - u0) * 0.35),
+                               text if room >= 3 * len(text) + 6 else "", col))
 
         # packets: a glowing head with a fading tail, from sender to receiver
         heads = []
@@ -525,6 +677,10 @@ class View:
                         cv.dot(q[0] + 1, q[1], mix(c, FAINT, k / 9))
                 heads.append((lerp(center[a], center[b], u0 + (u1 - u0) * ease(age / FLY)), c, now))
         cv.flush_dots()
+        for (hx, hy), head, (tx, ty), text, col in arrows:
+            if text:
+                cv.put(int(tx // 2) - (len(text) + 2) // 2, int(ty // 4), f" {text} ", col, True)
+            cv.put(int(hx // 2), int(hy // 4), head, col, True)
 
         # labels: the first words of each message, fading out near the middle of its link
         for p in self.packets:
@@ -537,7 +693,10 @@ class View:
             cv.put(int(m[0] // 2) - len(label) // 2, int(m[1] // 4) - 1, label, mix(self.color[a], FAINT, fade))
 
         for n, b in boxes.items():
-            (self.draw_guest if n.startswith("@") else self.draw_node)(cv, n, b, now)
+            if n.startswith("@"):
+                self.draw_guest(cv, n, b, now)
+            else:
+                self.draw_node(cv, n, b, now, states[n], waits.get(n, []))
         for (px, py), c, t in heads:
             cv.put(int(px // 2), int(py // 4), "●", mix(c, WHITE, 0.5 + 0.5 * math.sin(t * 20)), True)
 
@@ -553,34 +712,43 @@ class View:
         info = f"{hour} in the last hour  {datetime.fromtimestamp(now):%H:%M:%S}"
         cv.put(w - len(info) - 1, 0, info, DIM)
 
-    def draw_node(self, cv, name, box, now):
+    def draw_node(self, cv, name, box, now, st, waits):
         x, y, bw, bh = box
         a = self.agents.by_name.get(name)
-        st = "offline" if not a else (a.get("agent_status") or "unknown")
         icon, label, scol = STATUS.get(st, STATUS["unknown"])
         c = self.color[name]
         if st == "working":
             icon = SPIN[int(now * 12) % len(SPIN)]
-            border = mix(c, WHITE, 0.25 + 0.25 * math.sin(now * 5))
-        elif st == "blocked":
+            border = mix(scol, WHITE, 0.2 + 0.2 * math.sin(now * 5))
+        elif st in ("blocked", "stuck"):
             border = scol if int(now * 2.5) % 2 else mix(scol, FAINT, 0.6)
         elif st == "offline":
             border = FAINT
         else:
-            border = mix(c, FAINT, 0.45)
+            border = mix(scol, FAINT, 0.35)
         border = mix(border, WHITE, self.flash(name, now))
         cv.box(x, y, bw, bh, border, dashed=st == "offline")
         inner = bw - 4
         right = f"{label} {icon}" if inner >= len(name) + len(label) + 3 else icon
         cv.put(x + 2, y + 1, cut(name, inner - len(right) - 1), c, True)
         cv.put(x + bw - 2 - len(right), y + 1, right, scol)
-        title = clean((a or {}).get("terminal_title_stripped") or "")
-        cv.put(x + 2, y + 2, cut(title, inner), SUB)
+        title, tcol = clean((a or {}).get("terminal_title_stripped") or ""), SUB
+        if st in ("waiting", "stuck"):  # whom it waits for, and since when
+            since = " · " + ago(now - waits[0][1])
+            whom = ", ".join(b for b, _ in waits)
+            title, tcol = cut(("waits for " if inner >= len(whom + since) + 10 else "→ ") + whom, inner - len(since)) + since, scol
+        elif st == "cleared":  # what it did last: the whole summary is in the feed below
+            last = next((e for e in reversed(self.journal.events) if e["from"] == name), None)
+            title = clean(str(last["text"]).strip().splitlines()[0]) if last and str(last["text"]).strip() else "new session"
+        cv.put(x + 2, y + 2, cut(title, inner), tcol)
         sub = clean(((a or {}).get("tokens") or {}).get("subagents") or "")
         self.draw_branch(cv, x + 2, y + 3, inner, name if a else None, sub)
         sent = sum(1 for e in self.feed.events if e["from"] == name)
         got = sum(1 for e in self.feed.events if e["to"] == name)
-        self.draw_ctx(cv, x + 2, y + 4, inner, name if a else None, f"⇡{sent} ⇣{got}")
+        extra, spent = f"⇡{sent} ⇣{got}", self.agents.spent.get(name) if a else None
+        if spent:  # tokens used today; the message counters give way in a narrow box
+            extra = f"Σ{short(spent)}  {extra}" if inner >= len(extra) + 22 else f"Σ{short(spent)}"
+        self.draw_ctx(cv, x + 2, y + 4, inner, name if a else None, extra)
 
     def draw_branch(self, cv, x, y, width, name, extra=""):
         branch = (self.agents.status.get(name) or {}).get("branch") if name else None
@@ -643,14 +811,15 @@ class View:
         self.draw_ctx(cv, x + 2, y + 4, inner, first, f"⇡{sent} ⇣{got}")
 
     def draw_feed(self, cv, w, fy, h, now):
-        title, hint = " messages ", " ↑↓ · Enter · q "
+        title, hint = " messages, ✓ finished tasks ", " click or ↑↓ · Enter · q "
         cv.put(0, fy, "──" + title + "─" * max(0, w - len(title) - len(hint) - 2) + hint, FAINT)
         cv.put(2, fy, title, SUB, True)
-        rows, ev = h - fy - 1, self.feed.events
+        rows, ev = h - fy - 1, self.items
+        self.rows = []
         if rows <= 0:
             return
         if not ev:
-            cv.put(2, fy + 1, "all quiet: team messages will show up here", DIM)
+            cv.put(2, fy + 1, "all quiet: team messages and finished tasks will show up here", DIM)
             return
         per = 2 if w < 70 else 1  # narrow pane: the text goes on its own line
         cap = max(1, rows // per)
@@ -662,14 +831,15 @@ class View:
         nw = min(16, max(len(n) for n in self.node))
         for r, e in enumerate(ev[self.top:self.top + cap]):
             yy, picked = fy + 1 + r * per, self.top + r == self.sel
-            cf, ct = self.color.get(e["from"], SUB), self.color.get(e["to"], SUB)
+            self.rows.append((yy, yy + per - 1, self.top + r))
+            cf, ct = self.color.get(e["from"], SUB), STATUS["cleared"][2] if e.get("done") else self.color.get(e["to"], SUB)
             age = now - e.get("_seen", 0)
             cv.put(0, yy, "›" if picked else " ", WHITE, True)
             cv.put(2, yy, datetime.fromtimestamp(e["ts"]).strftime("%H:%M:%S"), TEXT if picked else DIM)
             x = 12
             cv.put(x, yy, cut(e["from"], nw).rjust(nw), cf, True)
-            cv.put(x + nw + 1, yy, "━▶", mix(cf, ct, 0.5))
-            cv.put(x + nw + 4, yy, cut(e["to"], nw).ljust(nw), ct, True)
+            cv.put(x + nw + 1, yy, " ✓" if e.get("done") else "━▶", ct if e.get("done") else mix(cf, ct, 0.5))
+            cv.put(x + nw + 4, yy, cut("done" if e.get("done") else e["to"], nw).ljust(nw), ct, True)
             x += 2 * nw + 6
             if per == 2:
                 x, yy = 4, yy + 1
@@ -679,7 +849,7 @@ class View:
             cv.put(x, yy, shown, TEXT if picked or age < 8 else SUB, picked)
 
     def draw_modal(self, cv, w, h):
-        ev = self.feed.events
+        ev = self.items
         if not ev:
             self.modal = False
             return
@@ -689,15 +859,18 @@ class View:
         lines = []
         for para in str(e["text"]).splitlines() or [""]:
             lines += [clean(s, keep_spaces=True) for s in textwrap.wrap(para, inner)] or [""]
+        if e.get("done"):
+            lines += [""] + textwrap.wrap(clean(" · ".join(x for x in (
+                f"⎇ {e['branch']}" if e.get("branch") else "", f"session {e['session']}" if e.get("session") else "") if x)), inner)
         mh = max(6, min(h - 2, len(lines) + 5))
         room = mh - 5
         self.mscroll = min(self.mscroll, max(0, len(lines) - room))
         x0, y0 = (w - mw) // 2, (h - mh) // 2
-        cf, ct = self.color.get(e["from"], SUB), self.color.get(e["to"], SUB)
+        cf, ct = self.color.get(e["from"], SUB), STATUS["cleared"][2] if e.get("done") else self.color.get(e["to"], SUB)
         cv.box(x0, y0, mw, mh, cf)
         cv.put(x0 + 2, y0 + 1, e["from"], cf, True)
-        cv.put(x0 + 3 + len(e["from"]), y0 + 1, "━▶", mix(cf, ct, 0.5))
-        cv.put(x0 + 6 + len(e["from"]), y0 + 1, e["to"], ct, True)
+        cv.put(x0 + 3 + len(e["from"]), y0 + 1, " ✓" if e.get("done") else "━▶", ct if e.get("done") else mix(cf, ct, 0.5))
+        cv.put(x0 + 6 + len(e["from"]), y0 + 1, "done" if e.get("done") else e["to"], ct, True)
         stamp = datetime.fromtimestamp(e["ts"]).strftime("%d.%m %H:%M:%S")
         cv.put(x0 + mw - 2 - len(stamp), y0 + 1, stamp, DIM)
         for r, line in enumerate(lines[self.mscroll:self.mscroll + room]):
@@ -708,16 +881,21 @@ class View:
 
 # ── terminal ──────────────────────────────────────────────────────────────────────────────────────────
 
+KEYS = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b[\[O]([AB])|(.)", re.S)
+
+
 def keys(data):
-    data = data.replace("\x1b[A", "\0U").replace("\x1bOA", "\0U").replace("\x1b[B", "\0D").replace("\x1bOB", "\0D")
-    out, i = [], 0
-    while i < len(data):
-        if data[i] == "\0":
-            out.append("UP" if data[i + 1] == "U" else "DOWN")
-            i += 2
+    """Pressed keys; a left click is (column, line), the wheel works as the arrows."""
+    out = []
+    for button, x, y, act, arrow, char in KEYS.findall(data):
+        if arrow:
+            out.append("UP" if arrow == "A" else "DOWN")
+        elif button in ("64", "65"):
+            out.append("UP" if button == "64" else "DOWN")
+        elif button:
+            out += [(int(x) - 1, int(y) - 1)] if button == "0" and act == "M" else []
         else:
-            out.append(data[i])
-            i += 1
+            out.append(char)
     return out
 
 
@@ -728,7 +906,7 @@ def view(team):
     fd = sys.stdin.fileno() if sys.stdin.isatty() else None
     old = termios.tcgetattr(fd) if fd is not None else None
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    sys.stdout.write("\x1b[?1049h\x1b[?25l")
+    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
     size, running = None, True
     try:
         if fd is not None:
@@ -743,14 +921,14 @@ def view(team):
             if fd is None:
                 time.sleep(1 / FPS)
             elif select.select([fd], [], [], 1 / FPS)[0]:
-                for k in keys(os.read(fd, 64).decode("utf-8", "ignore")):
+                for k in keys(os.read(fd, 1024).decode("utf-8", "ignore")):
                     running = v.key(k) and running
     except KeyboardInterrupt:
         pass
     finally:
         if old is not None:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
-        sys.stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
 
 
@@ -783,7 +961,8 @@ def selftest():
     global TEAMS, LOGS, WINDOWS
     cmd = ("herdr agent prompt search-web '[from search-lead] it'\\''s ok; (really)' && "
            "/opt/homebrew/bin/herdr agent prompt search-api \"[from search-lead] two\nlines\" --wait --timeout 1000")
-    assert prompts(cmd) == [("search-web", "it's ok; (really)"), ("search-api", "two\nlines")], prompts(cmd)
+    assert prompts(cmd) == [("search-web", "it's ok; (really)", False), ("search-api", "two\nlines", False)], prompts(cmd)
+    assert prompts("herdr agent prompt a '[from b, reply needed] which one?'") == [("a", "which one?", True)]
     assert prompts("herdr agent wait search-web --until idle; herdr pane run w1:p2 'ls'") == []
     assert prompts("echo 'herdr agent prompt x y'") == []
     assert prompts("herdr agent prompt 'unterminated") == []
@@ -818,6 +997,73 @@ def selftest():
             v.key(k)
             assert v.render(80, 40, now + 6)
         assert keys("\x1b[Ab\x1b[B\r") == ["UP", "b", "DOWN", "\r"]
+        assert keys("\x1b[<0;5;7M\x1b[<0;5;7m\x1b[<65;1;1M\x1b") == [(4, 6), "DOWN", "\x1b"]
+        # why an agent is quiet: waits for an answer, nobody is on it, or its task is done and the session cleared
+        def ask(a, b, text="which one?", prefix=", reply needed"):
+            log_hook(a, {"tool_input": {"command": f"herdr agent prompt {b} '[from {a}{prefix}] {text}'"}})
+            v.tick(time.time())
+
+        def herdr(**status):
+            v.agents.by_name = {n.replace("_", "-"): {"agent_status": s} for n, s in status.items()}
+
+        def states(at):
+            waits = v.waits()
+            return [v.state(n, waits, at) for n in v.names]
+
+        def frame(at):
+            return re.sub(r"\x1b\[[^a-zA-Z]*[a-zA-Z]", "", v.render(120, 40, at))
+        herdr(t_lead="idle", t_a="done", t_b="working")
+        assert v.names == ["t-lead", "t-a", "t-b"] and states(now) == ["idle", "done", "working"]  # plain messages: no waits
+        ask("t-lead", "t-a")
+        ask("t-a", "t-b")
+        later = time.time() + 630
+        assert states(later) == ["waiting", "waiting", "working"]
+        assert "waits for t-b · 10m" in frame(later) and "waiting ◷" in frame(later) and " 10m " in frame(later)
+        herdr(t_lead="idle", t_a="done", t_b="blocked")  # the user has to decide: not stuck
+        assert states(later) == ["waiting", "waiting", "blocked"]
+        herdr(t_lead="idle", t_a="done", t_b="idle")  # t-b ended its turn without an answer
+        assert states(later) == ["stuck", "stuck", "idle"] and states(time.time() + 5) == ["waiting", "waiting", "idle"]
+        ask("t-b", "t-a", "and which one do you need?")  # a question in return: they wait for each other
+        assert [b for b, _ in v.waits()["t-a"]] == ["t-b"] and [b for b, _ in v.waits()["t-b"]] == ["t-a"]
+        assert states(later) == ["stuck"] * 3 and frame(later)
+        assert re.search(r"│◀[^│]*▶│", frame(later))  # each arrow head touches the box it points at
+        ask("t-a", "t-b", "the first", "")
+        ask("t-b", "t-a", "here it is", "")
+        assert set(v.waits()) == {"t-lead"}
+        with open(os.path.join(TEAMS, "t", "journal.jsonl"), "a") as f:
+            f.write(json.dumps({"ts": time.time() + 0.1, "agent": "t-b", "session": "s-1", "branch": "main@1",
+                                "text": "built the thing\nmore"}) + "\n")
+        with open(os.path.join(TEAMS, "t", "t-b.session.json"), "w") as f:
+            json.dump({"ts": time.time() + 0.2, "cleared": True, "sessions": ["s-1"]}, f)
+        v.agents.sessions, v.agents.spent = {"t-b": session_state("t-b")}, {"t-b": 3400000}
+        v.sel = 0
+        shown = frame(later)
+        assert states(later) == ["stuck", "done", "cleared"], states(later)
+        assert "cleared ✓" in shown and "built the thing" in shown and "Σ3.4M" in shown
+        assert v.items[-1]["done"] and v.sel == 0
+        x, y, *_ = v.boxes["t-b"]
+        v.key((x + 1, y + 1))  # a click on the agent opens its latest task
+        assert v.modal and "session s-1" in frame(later) and "⎇ main@1" in frame(later)
+        v.key((0, 0))
+        assert not v.modal
+        v.key((3, v.rows[0][0]))  # a click on a line of the feed opens that line
+        assert v.modal and v.sel == v.rows[0][2]
+        v.key("\x1b")
+        for size in ((164, 56), (40, 14), (20, 9)):
+            assert v.render(*size, later)
+        assert [ago(t) for t in (5, 600, 3700, 90000)] == ["just now", "10m", "1h 1m", "1d"] and session_state("nobody") == {}
+        # tokens used today: every answer once, though it takes several lines; yesterday's do not count
+        os.environ["CLAUDE_CONFIG_DIR"] = tmp
+        os.makedirs(os.path.join(tmp, "projects", "p"))
+        today = datetime.now().astimezone().replace(hour=12).isoformat()
+        with open(os.path.join(tmp, "projects", "p", "s-1.jsonl"), "w") as f:
+            for stamp, mid, n in ((today, "m1", 1), (today, "m1", 5), (today, "m2", 7), ("2020-01-01T00:00:00Z", "m0", 9)):
+                f.write(json.dumps({"timestamp": stamp, "message": {"id": mid, "usage": {
+                    "input_tokens": 1, "cache_read_input_tokens": 1000, "output_tokens": n}}}) + "\n")
+        meter = Spent()
+        assert meter.today(["s-1", "gone"]) == meter.today(["s-1"]) == 2014
+        del os.environ["CLAUDE_CONFIG_DIR"]
+        assert [short(n) for n in (12, 2014, 999600, 3400000)] == ["12", "2k", "1.0M", "3.4M"]
         # another team: team.tsv order wins, a message across teams lands in both logs and shows as a team node
         os.makedirs(os.path.join(TEAMS, "u"))
         for n in ("u-web", "u-boss"):

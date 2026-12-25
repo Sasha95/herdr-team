@@ -2,8 +2,15 @@
 # herdr-team: one Claude Code agent per project in Herdr. Every agent knows its teammates,
 # forwards tasks that belong to another project and hands joint work over with context.
 # The first teammate is the team lead: the only one who talks to other teams, through their leads.
-# usage: herdr-team TEAM_FILE    start the team
-#        herdr-team --teams      list the teams started on this machine, lead first
+# A finished task goes to the team journal and the teammate's session is cleared; the lead's is not.
+# usage: herdr-team TEAM_FILE                    start the team
+#        herdr-team --teams                      list the teams started on this machine, lead first
+#        herdr-team --journal TEAM [WORD]        finished tasks: the latest 20, or all that mention WORD
+#        herdr-team --session ID [WORD]          a session from a journal in short, or the parts that mention WORD
+# used by the agents and their hooks:
+#        herdr-team --done TEAM NAME "SUMMARY"   write a finished task to the journal (or SUMMARY on stdin)
+#        herdr-team --hook-start TEAM NAME       SessionStart: note the new session, show the latest finished work
+#        herdr-team --hook-stop TEAM NAME        Stop: clear the session if the turn ended with --done
 # TEAM_FILE: one teammate per line, NAME PATH ROLE (# starts a comment), as many as you like, e.g.
 #   web     ~/app/web     Next.js frontend: pages, components, API calls
 #   api     ~/app/api     Node.js API: the HTTP API the frontend uses
@@ -27,12 +34,133 @@ listing() {
     if ($1 != t) { t = $1; print "\"" t "\" — lead \"" $2 "\":" }
     print "- \"" $2 "\": " $3 " — " $4 }'
 }
-if [ "$1" = --teams ]; then
+# teammate TEAM NAME: is there such a teammate
+teammate() { [ -f "$root/$1/team.tsv" ] && cut -f1 "$root/$1/team.tsv" | grep -qxF -- "$2"; }
+# is_lead TEAM NAME
+is_lead() { [ "$(head -n 1 "$root/$1/team.tsv" | cut -f1)" = "$2" ]; }
+# entries: journal lines on stdin as text
+entries() {
+  jq -r '"\(.ts | strflocaltime("%Y-%m-%d %H:%M")) · \(.agent)\(if .branch != "" then " · " + .branch else "" end) · session \(if .session != "" then .session else "unknown" end)\n\(.text)\n"'
+}
+
+case $1 in
+--teams)
   listing ""
   exit 0
-fi
+  ;;
+--done)
+  teammate "$2" "$3" || { echo "herdr-team: no agent \"$3\" in team \"$2\"" >&2; exit 1; }
+  if [ $# -ge 4 ]; then text=$4; else text=$(cat); fi
+  [ -n "$(printf '%s' "$text" | tr -d '[:space:]')" ] || { echo "herdr-team: the summary is empty" >&2; exit 1; }
+  branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+  [ -z "$branch" ] || branch="$branch@$(git rev-parse --short HEAD 2>/dev/null)"
+  jq -cn --arg agent "$3" --arg session "$CLAUDE_CODE_SESSION_ID" --arg branch "$branch" --arg text "$text" \
+    '{ts: (now * 1000 | floor / 1000), agent: $agent, session: $session, branch: $branch, text: $text}' \
+    >> "$root/$2/journal.jsonl" || exit 1
+  if is_lead "$2" "$3"; then echo "Saved to the team journal."
+  else echo "Saved to the team journal. End your turn now: the session is cleared right after it."; fi
+  exit 0
+  ;;
+--journal)
+  [ -f "$root/$2/team.tsv" ] || { echo "herdr-team: no such team: $2" >&2; exit 1; }
+  [ -s "$root/$2/journal.jsonl" ] || { echo "The journal is empty."; exit 0; }
+  if [ -n "$3" ]; then
+    found=$(jq -c --arg w "$3" 'select([.agent, .branch, .session, .text] | join("\n") | test($w; "i"))' "$root/$2/journal.jsonl") || exit 1
+    if [ -n "$found" ]; then printf '%s\n' "$found" | entries; else echo "Nothing in the journal mentions \"$3\"."; fi
+  else
+    tail -n 20 "$root/$2/journal.jsonl" | entries
+  fi
+  exit 0
+  ;;
+--session)
+  # only sessions from the journals: the agents may run this without confirmation
+  case $2 in "" | *[!A-Za-z0-9-]*) echo "usage: herdr-team --session ID [WORD]" >&2; exit 2 ;; esac
+  cat "$root"/*/journal.jsonl 2>/dev/null | jq -e -n --arg id "$2" 'any(inputs; .session == $id)' >/dev/null ||
+    { echo "herdr-team: session $2 is not in any team journal" >&2; exit 1; }
+  file=
+  for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$2.jsonl"; do [ -f "$f" ] && file=$f; done
+  [ -n "$file" ] || { echo "The transcript of session $2 is gone (Claude Code deletes old ones, after 30 days by default). Rely on the journal." >&2; exit 1; }
+  # who said what, one line each: messages, commands and errors. With WORD: whatever mentions it, command output included
+  jq -Rr --arg w "$3" '
+    def flat: if type == "string" then . elif type == "array" then map(.text? // "") | join("\n") else "" end;
+    fromjson? | select(.isSidechain != true and .isMeta != true) | (.timestamp // "")[11:16] as $t
+    | if .type == "user" then
+        .message.content | if type == "string" then ["user", .] else .[]
+          | if .type == "text" then ["user", .text]
+            elif .type == "tool_result" and (.is_error == true or $w != "") then [if .is_error == true then "error" else "output" end, (.content | flat)]
+            else empty end end
+      elif .type == "assistant" then
+        .message.content[]? | if .type == "text" then ["agent", .text]
+          elif .type == "tool_use" then ["tool", .name + " " + (.input | .command? // .file_path? // .pattern? // .description? // tostring)]
+          else empty end
+      elif .type == "attachment" and .attachment.type? == "queued_command" then ["user", (.attachment.prompt | flat)]
+      else empty end
+    | .[0] as $who | .[1]
+    | if $w == "" then gsub("\\s+"; " ") | if length > 300 then .[:300] + "…" else . end
+      else . as $s | match($w; "i").offset as $i | ([$i - 500, 0] | max) as $a
+        | (if $a > 0 then "…" else "" end) + $s[$a:$i + 1000] + (if ($s | length) > $i + 1000 then "…" else "" end) end
+    | "\($t) \($who): \(.)"' "$file" | awk '
+    { n += length($0) + 1; l[NR] = $0 }
+    END { i = 1; while (n > 24000 && i < NR) { n -= length(l[i]) + 1; i++ }
+      if (!NR) print "Nothing found."
+      if (i > 1) print "(the beginning is cut off: narrow it down with a WORD)"
+      for (; i <= NR; i++) print l[i] }'
+  exit 0
+  ;;
+--hook-start)
+  teammate "$2" "$3" || exit 0
+  input=$(cat)
+  # for the team graph: a new session waits for nobody; all its sessions, to count the tokens they used
+  state=$root/$2/$3.session.json
+  old=$(jq -c '.sessions // []' "$state" 2>/dev/null)
+  printf '%s' "$input" | jq -c --argjson old "${old:-[]}" \
+    '{ts: now, cleared: (.source == "clear"), sessions: ($old - [.session_id] + [.session_id] | .[-50:])}' > "$state"
+  journal=$root/$2/journal.jsonl
+  [ -s "$journal" ] || exit 0
+  if is_lead "$2" "$3"; then
+    echo "The latest finished tasks of your team (more: $self --journal $2):"
+    tail -n 10 "$journal" | entries
+  else
+    last=$(jq -c --arg n "$3" 'select(.agent == $n)' "$journal" | tail -n 1)
+    [ -n "$last" ] || exit 0
+    echo "Your previous task, finished in an earlier session (details: $self --session ID [word]):"
+    printf '%s\n' "$last" | entries
+  fi
+  exit 0
+  ;;
+--hook-stop)
+  teammate "$2" "$3" || exit 0
+  input=$(cat)
+  # the turn that just ended used the session: it is not a freshly cleared one any more
+  state=$root/$2/$3.session.json
+  [ -f "$state" ] && new=$(jq -c '.cleared = false' "$state") && printf '%s\n' "$new" > "$state"
+  [ "$HERDR_ENV" = 1 ] && [ -n "$HERDR_PANE_ID" ] || exit 0
+  is_lead "$2" "$3" && exit 0
+  # a command the agent left running still needs this session
+  printf '%s' "$input" | jq -e 'any(.background_tasks[]?; .status == "running")' >/dev/null && exit 0
+  # a message that came during the turn starts the next one right away: let it, that turn ends here too
+  sleep "${HERDR_TEAM_CLEAR_DELAY:-2}"
+  # finished = --done succeeded and nothing came after it: no other command, no new message
+  tail -n 400 "$(printf '%s' "$input" | jq -r '.transcript_path // empty')" 2>/dev/null |
+    jq -Rc 'fromjson? | select(.isSidechain != true and .isMeta != true)' |
+    jq -es --arg cmd "--done $2 $3" '
+      def uses: .message.content[]? | objects | select(.type == "tool_use");
+      . as $l
+      | ([range($l | length) | select(any($l[.] | uses; .input.command? // "" | contains($cmd)))] | last) as $i
+      | $i != null
+        and ([$l[$i] | uses] | last | .id) as $id
+          | any($l[$i + 1:][] | .message.content[]? | objects; .type == "tool_result" and .tool_use_id == $id and .is_error != true)
+            and all($l[$i + 1:][];
+              ([uses] == []) and .attachment.type? != "queued_command"
+              and (.type != "user" or (.message.content | type == "array" and all(.[]; .type != "text"))))' >/dev/null || exit 0
+  case $("$herdr" agent get "$HERDR_PANE_ID" 2>/dev/null | jq -r '.result.agent.agent_status // empty') in
+  idle | done) "$herdr" agent prompt "$HERDR_PANE_ID" /clear >/dev/null 2>&1 ;;
+  esac
+  exit 0
+  ;;
+esac
 
-team=${1:?usage: herdr-team TEAM_FILE | herdr-team --teams}
+team=${1:?usage: herdr-team TEAM_FILE | --teams | --journal TEAM [WORD] | --session ID [WORD]}
 [ -f "$team" ] || { echo "herdr-team: no such file: $team" >&2; exit 1; }
 label=$(basename "$team" .txt)
 dir="$root/$label"
@@ -57,7 +185,7 @@ Team rules:
 2. If the task spans several projects, do your part and hand the rest to the owners, each their own part: what is already done, the contract (endpoints, fields, types, request and response examples), file paths and exactly what is needed from them. If your part depends on someone else's, ask for it first and continue when the reply arrives.
 3. You may read another project to understand the contract, but only its own agent may change it. Don't delegate work in another project to subagents.
 4. If you changed something others depend on (APIs, shared types, environment variables, routes), immediately tell those affected what changed and where.
-5. A message that starts with "[from X]" came from agent X, not from the user. Carry out its task by these same rules; when done, reply in one message to whoever is waiting for the result (X or the agent X named), if anyone is. When forwarding such a task, say who is waiting for the result. If it is a report, continue your work taking it into account. Don't reply to reports and acknowledgements and don't say thanks, or the agents will loop. Don't return a task to the sender without doing your part.
+5. A message that starts with "[from X]" or "[from X, reply needed]" came from agent X, not from the user. Carry out its task by these same rules; when done, reply in one message to whoever is waiting for the result (X or the agent X named), if anyone is. When forwarding such a task, say who is waiting for the result. If it is a report, continue your work taking it into account. Don't reply to reports and acknowledgements and don't say thanks, or the agents will loop. Don't return a task to the sender without doing your part.
 EOF
   if [ "$1" = "$lead" ]; then
     cat <<EOF
@@ -69,10 +197,22 @@ EOF
   else
     echo "6. Don't send a task or question for another Herdr team to its members: pass it to your lead \"${lead}\", who will contact their lead."
   fi
+  if [ "$1" = "$lead" ]; then after="Your own session is not cleared after it."
+  else after="End your turn after it: the session is cleared, and what is not in the summary is gone from your memory."; fi
+  cat <<EOF
+7. When a task is finished, its result is sent to whoever is waiting and you wait for nothing yourself, record it in the team journal with the last command of the turn: $self --done $label $1 "<summary>". ${after} Write up to ten lines: what was asked and by whom, what you did, decisions and their reasons, files, changed contracts, how it was checked, what is left. Don't record while you wait for an agent, for the user's decision or for a running command, and don't record a mere answer or a report you have read.
+8. The journal knows who did what and in which session: $self --journal $label [word]. An agent's memory starts over after each task, so continue finished work from its journal entry. If the entry is not enough to understand the problem, or the first fix didn't work, don't guess: read what happened in the old session and find what got lost: $self --session <session id> [word] (the conversation in short, or only the parts with that word).
+EOF
+  if [ "$1" = "$lead" ]; then
+    cat <<EOF
+9. The user reports bugs and inaccuracies to you. First find the work in the journal, then forward the problem to the agent who did it: the user's words verbatim, the journal entry with its session id and the files to start with. If several agents took part, decide by their entries whose part it is. If the agent could not fix it, have it read the old session (rule 8) before the next attempt. When it is fixed, tell the user in brief.
+EOF
+  fi
   cat <<EOF
 
 How to message an agent (Bash command):
   herdr agent prompt <name> "[from $1] <text>"
+If you wait for an answer (a question, a part you depend on, a task whose result you need), start with "[from $1, reply needed]": the team graph shows whom you wait for. Answers, reports and notices go without it.
 The message may span several lines. It arrives even if the agent is busy: it will read it after its current task. The reply does not come back from this command, it arrives as a separate message; if you can't continue without it, end your turn and tell the user whom you are waiting for. The agent_blocked error means the agent is waiting for the user's decision: wait for it (herdr agent wait <name> --until idle --until done --timeout 600000) and send again.
 EOF
 }
@@ -80,16 +220,21 @@ EOF
 printf '%s\n' "$members" | while IFS=$tab read -r name path role; do
   rules "$name" "$path" "$role" > "$dir/$name.md"
   # auto mode blocks messages to other agents ("Unsanctioned Communication"): allow them, to teammates only,
-  # and for the lead also to the other teams' leads and the team list. With the graph installed, its status line
+  # and for the lead also to the other teams' leads and the team list; the journal is open to all. With the graph installed, its status line
   # reports the teammate's branch and context use to the graph and the sidebar.
   status_line=
   [ -f "$graph" ] && status_line="python3 '$graph' statusline"
-  is_lead=false
-  [ "$name" = "$lead" ] && is_lead=true
+  leads_team=false
+  [ "$name" = "$lead" ] && leads_team=true
   { printf '%s\n' "$members" | awk -F'\t' -v me="$name" '$1 != me { print $1 }'
-    if $is_lead; then printf '%s\n' "$leads" | cut -f2; fi; } | grep . |
-    jq -R . | jq -cs --argjson lead "$is_lead" --arg teams "$self --teams" --arg sl "$status_line" \
-      '{permissions: {allow: ([.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"] + if $lead then ["Bash(\($teams))"] else [] end)}}
+    if $leads_team; then printf '%s\n' "$leads" | cut -f2; fi; } | grep . |
+    jq -R . | jq -cs --argjson lead "$leads_team" --arg self "$self" --arg team "$label" --arg me "$name" --arg sl "$status_line" \
+      '{permissions: {allow: ([.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"]
+           + ["Bash(\($self) --done \($team) \($me):*)", "Bash(\($self) --journal \($team):*)", "Bash(\($self) --session:*)"]
+           + if $lead then ["Bash(\($self) --teams)"] else [] end)},
+        hooks: {
+          SessionStart: [{matcher: "startup|clear", hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-start \($team | @sh) \($me | @sh)"}]}],
+          Stop: [{hooks: [{type: "command", async: true, timeout: 60, command: "\($self | @sh) --hook-stop \($team | @sh) \($me | @sh)"}]}]}}
        + if $sl != "" then {statusLine: {type: "command", command: $sl}} else {} end' \
       > "$dir/$name.settings.json"
   if "$herdr" api snapshot </dev/null | jq -e --arg n "$name" 'any(.result.snapshot.agents[]; .name == $n)' >/dev/null; then
