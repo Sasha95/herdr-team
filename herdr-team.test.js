@@ -27,15 +27,23 @@ case "$1 $2" in
   "agent start")
     if [ -f '${home}/busy' ]; then echo '{"result":{"type":"agent_started"}}'
     else touch '${home}/busy'; echo '{"error":{"code":"agent_pane_busy"}}'; fi ;;
+  "agent get") printf '{"result":{"agent":{"agent_status":"%s"}}}' "$(cat '${home}/status' 2>/dev/null || echo idle)" ;;
 esac
 `,
     { mode: 0o755 },
   );
-  const run = (...args) =>
+  const runIn = (input, extra, ...args) =>
     execFileSync("sh", [self, ...args], {
-      env: { ...process.env, HOME: home, XDG_STATE_HOME: path.join(home, "state"), HERDR_BIN_PATH: fake },
+      env: {
+        ...process.env, HOME: home, XDG_STATE_HOME: path.join(home, "state"), HERDR_BIN_PATH: fake, TZ: "UTC",
+        CLAUDE_CONFIG_DIR: "", CLAUDE_CODE_SESSION_ID: "", HERDR_TEAM_CLEAR_DELAY: "0", ...extra,
+      },
+      cwd: home,
+      input,
       encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
     });
+  const run = (...args) => runIn("", {}, ...args);
   const teamFile = (name, text) => {
     fs.writeFileSync(path.join(home, name + ".txt"), text);
     return path.join(home, name + ".txt");
@@ -43,11 +51,12 @@ esac
   const state = (...p) => path.join(home, "state", "herdr-team", ...p);
   const read = (...p) => fs.readFileSync(state(...p), "utf8");
   const allow = (...p) => JSON.parse(read(...p)).permissions.allow;
-  return { home, run, teamFile, state, read, allow };
+  return { home, run, runIn, teamFile, state, read, allow };
 }
 
 const app = "# name path role\nweb  ~/web   Next.js frontend: pages,  components\n\napi  ~/api   Node.js API\nworker ~/worker Background jobs\n";
 const may = (...names) => names.flatMap((n) => [`Bash(herdr agent prompt ${n}:*)`, `Bash(herdr agent wait ${n}:*)`]);
+const own = (team, name) => [`Bash(${self} --done ${team} ${name}:*)`, `Bash(${self} --journal ${team}:*)`, `Bash(${self} --session:*)`];
 
 test("starts missing teammates with team rules, leaves running ones alone, opens the graph by the lead", () => {
   const { home, run, teamFile, state, read, allow } = setup();
@@ -77,8 +86,14 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
     start("worker", "w1:p2"),
   ]);
   // every teammate may message and wait for each of the others; the lead (first line) may also list the teams
-  assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), `Bash(${self} --teams)`]);
-  assert.deepStrictEqual(allow("app", "worker.settings.json"), may("web", "api"));
+  assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), ...own("app", "web"), `Bash(${self} --teams)`]);
+  assert.deepStrictEqual(allow("app", "worker.settings.json"), [...may("web", "api"), ...own("app", "worker")]);
+  // the hooks that note a new session and clear a finished one
+  const { hooks } = JSON.parse(read("app", "worker.settings.json"));
+  assert.deepStrictEqual(hooks, {
+    SessionStart: [{ matcher: "startup|clear", hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-start 'app' 'worker'` }] }],
+    Stop: [{ hooks: [{ type: "command", async: true, timeout: 60, command: `'${self}' --hook-stop 'app' 'worker'` }] }],
+  });
   // the graph's status line reports branch and context use of every teammate
   const statusLine = { type: "command", command: `python3 '${home}/.claude/hooks/agent-graph.py' statusline` };
   assert.deepStrictEqual(JSON.parse(read("app", "worker.settings.json")).statusLine, statusLine);
@@ -91,7 +106,11 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   assert.ok(web.includes('herdr agent prompt <name> "[from web] <text>"'));
   assert.ok(web.includes("\n6. You are the lead of team \"app\": only you talk to other Herdr teams."));
   assert.ok(web.includes(`\nOther Herdr teams (fresh list: ${self} --teams):\nnone yet\n`));
+  assert.ok(web.includes(`${self} --done app web "<summary>". Your own session is not cleared after it.`));
+  assert.ok(web.includes("\n9. The user reports bugs and inaccuracies to you."));
   const worker = read("app", "worker.md");
+  assert.ok(worker.includes(`${self} --done app worker "<summary>". End your turn after it: the session is cleared`));
+  assert.ok(worker.includes(`${self} --session <session id> [word]`) && !worker.includes("\n9. "));
   assert.ok(worker.includes(`- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n`));
   assert.ok(worker.includes("\n6. Don't send a task or question for another Herdr team to its members: pass it to your lead \"web\""));
   assert.ok(!worker.includes("Other Herdr teams"));
@@ -105,16 +124,111 @@ test("a second team: its lead knows the first team, both leads may message each 
   const boss = read("ops", "boss.md");
   assert.ok(boss.includes(`\n"app" — lead "web":\n- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n`));
   assert.ok(!boss.includes("none yet"));
-  assert.deepStrictEqual(allow("ops", "boss.settings.json"), [...may("db", "web"), `Bash(${self} --teams)`]);
-  assert.deepStrictEqual(allow("ops", "db.settings.json"), may("boss"));
+  assert.deepStrictEqual(allow("ops", "boss.settings.json"), [...may("db", "web"), ...own("ops", "boss"), `Bash(${self} --teams)`]);
+  assert.deepStrictEqual(allow("ops", "db.settings.json"), [...may("boss"), ...own("ops", "db")]);
   assert.strictEqual(JSON.parse(read("ops", "db.settings.json")).statusLine, undefined); // no graph installed here
   // the first team's lead got the new lead added, once, even when the second team starts again
   run(teamFile("ops", "boss ~/boss Ops coordinator\ndb ~/db Database\n"));
-  assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), `Bash(${self} --teams)`, ...may("boss")]);
-  assert.deepStrictEqual(allow("app", "api.settings.json"), may("web", "worker"));
+  assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), ...own("app", "web"), `Bash(${self} --teams)`, ...may("boss")]);
+  assert.deepStrictEqual(allow("app", "api.settings.json"), [...may("web", "worker"), ...own("app", "api")]);
   assert.strictEqual(
     run("--teams"),
     `"app" — lead "web":\n- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n- "worker": ${home}/worker — Background jobs\n` +
       `"ops" — lead "boss":\n- "boss": ${home}/boss — Ops coordinator\n- "db": ${home}/db — Database\n`,
   );
+});
+
+test("the journal: finished tasks by agent, branch and session; new sessions start from it", () => {
+  const { home, run, runIn, teamFile, state, read } = setup();
+  run(teamFile("app", app));
+  assert.strictEqual(run("--journal", "app"), "The journal is empty.\n");
+  assert.strictEqual(runIn('{"source":"startup","session_id":"s0"}', {}, "--hook-start", "app", "api"), "");
+
+  const done = (name, session, text) => runIn("", { CLAUDE_CODE_SESSION_ID: session }, "--done", "app", name, text);
+  assert.match(done("api", "s1", "Added POST /exports\nWhy: \"it's\" slow"), /End your turn now/);
+  assert.strictEqual(done("web", "s2", "Экспорт: кнопка"), "Saved to the team journal.\n"); // the lead keeps its session
+  runIn("from `stdin` $x\n", { CLAUDE_CODE_SESSION_ID: "s3" }, "--done", "app", "worker");
+  assert.throws(() => done("nobody", "s4", "x"), /no agent "nobody"/);
+  assert.throws(() => done("api", "s4", " \n"), /summary is empty/);
+
+  const all = run("--journal", "app").replace(/^\d{4}-\d\d-\d\d \d\d:\d\d/gm, "TIME");
+  assert.strictEqual(all, "TIME · api · session s1\nAdded POST /exports\nWhy: \"it's\" slow\n\n" +
+    "TIME · web · session s2\nЭкспорт: кнопка\n\nTIME · worker · session s3\nfrom `stdin` $x\n\n");
+  assert.match(run("--journal", "app", "ЭКСПОРТ"), /^[^\n]* web · session s2\n[^\n]*\n\n$/);
+  assert.strictEqual(run("--journal", "app", "nothing"), 'Nothing in the journal mentions "nothing".\n');
+
+  // a teammate gets its own latest task, the lead the latest ones of the whole team
+  const start = (name, source, id) => runIn(JSON.stringify({ source, session_id: id }), {}, "--hook-start", "app", name);
+  const api = start("api", "clear", "s5");
+  assert.ok(api.startsWith("Your previous task") && api.includes("session s1") && !api.includes("s2"));
+  const web = start("web", "startup", "s6");
+  assert.ok(["s1", "s2", "s3"].every((s) => web.includes("session " + s)));
+  const { ts, ...rest } = JSON.parse(read("app", "api.session.json"));
+  assert.ok(ts > 1e9);
+  assert.deepStrictEqual(rest, { cleared: true, sessions: ["s0", "s5"] });
+  assert.ok(fs.existsSync(state("app", "journal.jsonl")) && home);
+});
+
+// lines of a Claude Code transcript
+const said = (text, more = {}) => ({ type: "user", timestamp: "2026-12-25T10:00:00Z", message: { content: text }, ...more });
+const answer = (text) => ({ type: "assistant", timestamp: "2026-12-25T10:01:00Z", message: { content: [{ type: "text", text }] } });
+const bash = (id, command) => ({ type: "assistant", timestamp: "2026-12-25T10:02:00Z", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command } }] } });
+const result = (id, content, is_error = false) => ({ type: "user", timestamp: "2026-12-25T10:03:00Z", message: { content: [{ type: "tool_result", tool_use_id: id, content, is_error }] } });
+const jsonl = (file, lines) => fs.writeFileSync(file, lines.map((l) => JSON.stringify(l) + "\n").join(""));
+
+test("an old session is read in short or by a word, and only if a journal knows it", () => {
+  const { home, run, runIn, teamFile } = setup();
+  run(teamFile("app", app));
+  const projects = path.join(home, ".claude", "projects", "p");
+  fs.mkdirSync(projects, { recursive: true });
+  const talk = [
+    said("[from web] make exports"), said("caveat", { isMeta: true }), said("inner", { isSidechain: true }),
+    answer("A queue\nfits better. " + "x".repeat(400)), bash("t1", "npm test"), result("t1", "14 passed, queue ok"),
+    bash("t2", "npm run lint"), result("t2", [{ type: "text", text: "no such script" }], true),
+  ];
+  jsonl(path.join(projects, "s1.jsonl"), talk);
+  jsonl(path.join(projects, "private.jsonl"), talk);
+  runIn("", { CLAUDE_CODE_SESSION_ID: "s1" }, "--done", "app", "api", "exports");
+  runIn("", { CLAUDE_CODE_SESSION_ID: "old" }, "--done", "app", "api", "long ago");
+  assert.strictEqual(run("--session", "s1"), "10:00 user: [from web] make exports\n" +
+    `10:01 agent: A queue fits better. ${"x".repeat(279)}…\n10:02 tool: Bash npm test\n10:02 tool: Bash npm run lint\n10:03 error: no such script\n`);
+  const queue = run("--session", "s1", "QUEUE");
+  assert.ok(queue.includes("agent: A queue\nfits better.") && queue.includes("output: 14 passed, queue ok") && !queue.includes("lint"));
+  assert.strictEqual(run("--session", "s1", "nothing"), "Nothing found.\n");
+  assert.throws(() => run("--session", "private"), /not in any team journal/);
+  assert.throws(() => run("--session", "../p/private"), /usage/);
+  assert.throws(() => run("--session", "old"), /transcript of session old is gone/);
+});
+
+test("the session is cleared only when the turn ended with a recorded task", () => {
+  const { home, run, runIn, teamFile, read } = setup();
+  run(teamFile("app", app));
+  const transcript = path.join(home, "t.jsonl");
+  const cleared = (name, lines, input = {}, status = "idle") => {
+    jsonl(transcript, lines);
+    fs.writeFileSync(path.join(home, "status"), status);
+    fs.rmSync(path.join(home, "calls"), { force: true });
+    runIn(JSON.stringify({ transcript_path: transcript, ...input }), { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p2" }, "--hook-stop", "app", name);
+    const calls = fs.existsSync(path.join(home, "calls")) ? fs.readFileSync(path.join(home, "calls"), "utf8") : "";
+    return calls.includes("agent prompt w1:p2 /clear");
+  };
+  const done = bash("d", `${self} --done app api "exports"`);
+  const finished = [said("make exports"), bash("a", "npm test"), result("a", "ok"), done, result("d", "Saved"), answer("Done.")];
+  assert.ok(cleared("api", finished));
+  assert.ok(cleared("api", finished, {}, "done")); // finished, the user has not looked yet
+  assert.ok(!cleared("api", finished, {}, "working")); // the next message is already being worked on
+  assert.ok(!cleared("api", finished, { background_tasks: [{ status: "running" }] }));
+  assert.ok(!cleared("worker", finished)); // somebody else's --done
+  assert.ok(!cleared("web", [...finished.slice(0, 3), bash("d", `${self} --done app web "x"`), result("d", "Saved")])); // the lead
+  assert.ok(!cleared("api", finished.slice(0, 3))); // waits for an answer or just ended the turn
+  assert.ok(!cleared("api", [...finished.slice(0, 4), result("d", "the summary is empty", true), answer("Hm.")]));
+  assert.ok(!cleared("api", [...finished, said("one more thing"), answer("What?")]));
+  assert.ok(!cleared("api", [...finished, { type: "attachment", attachment: { type: "queued_command", prompt: "late" } }, answer("Yes")]));
+  assert.ok(!cleared("api", [...finished, bash("b", "ls"), result("b", "")]));
+  assert.ok(!cleared("api", []));
+
+  // a turn in a cleared session uses it: the graph stops showing it as cleared
+  runIn('{"source":"clear","session_id":"s1"}', {}, "--hook-start", "app", "api");
+  cleared("api", [said("hi"), answer("hi")]);
+  assert.strictEqual(JSON.parse(read("app", "api.session.json")).cleared, false);
 });
