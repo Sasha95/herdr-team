@@ -18,9 +18,8 @@ function setup() {
   const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t", ...args], { cwd: repo, encoding: "utf8" });
   git("init", "-q", "-b", "main");
   const hunk = (body = "sleep 20") => {
-    const text = `#!/bin/sh\n[ "$1" = warm ] && exit\necho "args: $*"\necho "size: $(stty size)"\necho "daemon off: $HUNK_MCP_DISABLE"\n${body}\n`;
+    const text = `#!/bin/sh\n[ "$2" = --help ] && { echo "\${HUNK_HELP---no-watch}"; exit; }\necho "args: $*"\necho "size: $(stty size)"\necho "daemon off: $HUNK_MCP_DISABLE"\n${body}\n`;
     fs.writeFileSync(path.join(bin, "hunk"), text, { mode: 0o755 });
-    execFileSync(path.join(bin, "hunk"), ["warm"]); // macOS checks a new script on its first start: later than the keys come
   };
   const run = (input, { cwd = repo, config = "", env = {} } = {}) => {
     fs.mkdirSync(path.join(dir, "herdr"), { recursive: true });
@@ -68,6 +67,7 @@ test("Hunk with the changes and Herdr's theme; Esc and a click on the ✕ close 
   const seen = run("\x1b", { config: '[theme]\nname = "tokyo-night"\n' });
   assert.match(seen, /^closed/);
   assert.match(seen, /args: diff HEAD --no-watch --sidebar --theme tokyo-night --transparent-bg\r/);
+  assert.doesNotMatch(run("\x1b", { env: { HUNK_HELP: "an older Hunk" } }), /--no-watch/);
   assert.match(seen, /size: 29 96\r/); // the ✕ has the other 4 columns, the switch the last row
   assert.match(seen, /daemon off: 1\r/);
   assert.match(run("\x1b[<0;99;1M"), /^closed[^]*--theme catppuccin-mocha/);

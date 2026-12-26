@@ -168,7 +168,9 @@ def viewer(tmp, against):
     # no --watch: in a long session it takes more and more memory, and this window is a quick look
     if not hunk:
         return None
-    argv = [hunk, "diff", *([against] if against else []), "--no-watch", "--sidebar", "--theme", theme(), "--transparent-bg"]
+    options = subprocess.run([hunk, "diff", "--help"], capture_output=True, encoding="utf-8", errors="replace").stdout
+    no_watch = ["--no-watch"] * ("--no-watch" in options)  # Hunk 0.23 has no such option and does not watch by itself
+    argv = [hunk, "diff", *([against] if against else []), *no_watch, "--sidebar", "--theme", theme(), "--transparent-bg"]
     about = notes(against) if against else None
     if about:
         with open(os.path.join(tmp, "notes.json"), "w", encoding="utf-8") as f:
