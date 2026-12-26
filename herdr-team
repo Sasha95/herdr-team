@@ -223,7 +223,7 @@ team_here() {
       [ -f "$f" ] || continue
       cut -f2 "$f" | { [ "$how" = lead ] && head -n 1 || cat; } | while read -r p; do
         p=$(cd "$p" 2>/dev/null && pwd -P)/
-        case $how:$p in lead:"$1/" | all:"$1/"*) ;; *) echo no; break ;; esac
+        case $how:$p in (lead:"$1/" | all:"$1/"*) ;; (*) echo no; break ;; esac # bash 3.2 (sh on macOS) needs the "(" inside $( )
       done | grep -q no || basename "$(dirname "$f")"
     done)
     [ -z "$found" ] || { printf '%s\n' "$found"; return; }
