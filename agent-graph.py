@@ -345,9 +345,7 @@ def statusline(data, team="", name=""):
             json.dump({**windows(), model_id: size}, f)
     model = (data.get("model") or {}).get("display_name") or ""
     who = f"{name}, {'lead of' if members(team)[:1] == [name] else 'team'} {team}" if name else ""
-    spent = session_spent(data.get("session_id") or "", pane) if pane else 0
-    print(" · ".join(x for x in (who, f"⎇ {status['branch']}" if status["branch"] else "", ctx,
-                                 f"Σ{short(spent)} this session" if spent else "", model) if x))
+    print(" · ".join(x for x in (who, f"⎇ {status['branch']}" if status["branch"] else "", ctx, model) if x))
 
 
 def transcript_tokens(session_id):
@@ -377,96 +375,6 @@ def transcript_tokens(session_id):
 
 def short(n):
     return f"{n / 1e6:.1f}M" if n >= 999500 else f"{n / 1e3:.0f}k" if n >= 1000 else str(n)
-
-
-def transcripts(sid):
-    """The transcript of a session and those of its subagents."""
-    root = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects", "*", glob.escape(sid))
-    return glob.glob(root + ".jsonl") + glob.glob(os.path.join(root, "subagents", "*.jsonl")) if sid else []
-
-
-def used_by(message):
-    return sum(message["usage"].get(k) or 0 for k in (*TOKENS, "output_tokens"))
-
-
-def session_spent(sid, pane):
-    """Tokens a session has used, for the status line. It is a new process each time, so how far the transcripts are read is
-    kept in a file: {"sid", "files": {path: [position, tokens, id of the last answer, its tokens]}}."""
-    kept = os.path.join(LOGS, f"spent-{pane}.json")
-    try:
-        with open(kept, encoding="utf-8") as f:
-            state = json.load(f)
-    except (OSError, ValueError):
-        state = {}
-    if state.get("sid") != sid:
-        state = {"sid": sid, "files": {}}
-    before = json.dumps(state)
-    for path in transcripts(sid):
-        pos, total, last, used = state["files"].get(path, [0, 0, "", 0])
-        try:
-            with open(path, "rb") as f:
-                f.seek(pos)
-                chunk = f.read()
-        except OSError:
-            continue
-        chunk = chunk[:chunk.rfind(b"\n") + 1]
-        for line in chunk.split(b"\n"):
-            if b'"usage"' not in line:
-                continue
-            try:
-                message = json.loads(line)["message"]
-                n, mid = used_by(message), message["id"]
-            except (ValueError, KeyError, TypeError, AttributeError):
-                continue
-            total, last, used = total + n - (used if mid == last else 0), mid, n  # one answer takes several lines
-        state["files"][path] = [pos + len(chunk), total, last, used]
-    if json.dumps(state) != before:
-        try:
-            os.makedirs(LOGS, exist_ok=True)
-            with open(f"{kept}.{os.getpid()}", "w", encoding="utf-8") as f:
-                json.dump(state, f)
-            os.replace(f.name, kept)
-        except OSError:
-            pass
-    return sum(total for _, total, *_ in state["files"].values())
-
-
-class Spent:
-    """Tokens the agents have used today, output and cached input included: from the transcripts of their sessions."""
-
-    def __init__(self):
-        self.files = {}  # path -> {"pos", "buf", "seen": {message id: (day, tokens)}}
-
-    def today(self, sessions):
-        day, total = datetime.now().date(), 0
-        for sid in sessions:
-            for path in transcripts(sid):
-                total += sum(n for d, n in self.read(path).values() if d == day)
-        return total
-
-    def read(self, path):
-        f = self.files.setdefault(path, {"pos": 0, "buf": b"", "seen": {}})
-        try:
-            if os.path.getsize(path) <= f["pos"]:
-                return f["seen"]
-            with open(path, "rb") as src:
-                src.seek(f["pos"])
-                chunk = src.read()
-                f["pos"] = src.tell()
-        except OSError:
-            return f["seen"]
-        *lines, f["buf"] = (f["buf"] + chunk).split(b"\n")
-        for line in lines:
-            if b'"usage"' not in line:
-                continue
-            try:
-                e = json.loads(line)
-                message, stamp = e["message"], datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00"))
-                used = used_by(message)
-                f["seen"][message["id"]] = (stamp.astimezone().date(), used)  # one answer takes several lines
-            except (ValueError, KeyError, TypeError, AttributeError):
-                continue
-        return f["seen"]
 
 
 def ago(seconds):
@@ -517,7 +425,6 @@ class Agents(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.by_name, self.status, self.slow, self.sessions = {}, {}, {}, {}
-        self.spent, self.meter = {}, Spent()
         self.changes, self.overlaps = {}, {}
 
     def run(self):
@@ -531,7 +438,6 @@ class Agents(threading.Thread):
             self.status = {n: self.read_status(n, a, tick % 4 == 0) for n, a in self.by_name.items()}
             self.sessions = {n: session_state(n) for n in self.by_name}
             if tick % 4 == 0:
-                self.spent = {n: self.meter.today(s.get("sessions") or []) for n, s in self.sessions.items()}
                 found = {n: changes((self.status.get(n) or {}).get("cwd") or a.get("foreground_cwd") or a.get("cwd"))
                          for n, a in self.by_name.items() if team_of(n)}
                 self.changes = {n: c for n, c in found.items() if c}
@@ -1048,9 +954,8 @@ class View:
         cv.put(x + 2, y + 2, cut(title, inner), tcol)
         sub = clean(((a or {}).get("tokens") or {}).get("subagents") or "")
         self.draw_branch(cv, x + 2, y + 3, inner, name if a else None, sub)
-        spent = self.agents.spent.get(name) if a else None  # tokens used today
         self.draw_changes(cv, x + 2, y + 4, inner, name)
-        self.draw_ctx(cv, x + 2, y + 5, inner, name if a else None, f"Σ{short(spent)}" if spent else "")
+        self.draw_ctx(cv, x + 2, y + 5, inner, name if a else None)
         if self.full(name):
             text = " ⚠ clear context " if bw > 20 else " ⚠ "
             cv.put(x + 2, y + bh - 1, text, STATUS["blocked"][2] if int(now * 2.5) % 2 else STATUS["stuck"][2], True)
@@ -1084,25 +989,22 @@ class View:
         if extra and len(text) + 2 + len(extra) <= width:
             cv.put(x + width - len(extra), y, extra, DIM)
 
-    def draw_ctx(self, cv, x, y, width, name, extra=""):
+    def draw_ctx(self, cv, x, y, width, name):
         """Context use: a bar with the percent from the statusLine, else the token count from the transcript."""
         st = (self.agents.status.get(name) or {}) if name else {}
-        tail = f"  {extra}" if extra else ""
         if st.get("ctx") is not None:
             pct = max(0, min(100, st["ctx"]))
             col = (166, 227, 161) if pct < 50 else (249, 226, 175) if pct < 75 else (250, 179, 135) if pct < 90 else (243, 139, 168)
             label = f" {'≈' if st.get('estimate') else ''}{pct}%"
-            bar_w = max(3, min(10, width - len(label) - len(tail)))
+            bar_w = max(3, min(10, width - len(label)))
             full = round(bar_w * pct / 100)
             cv.put(x, y, "▰" * full, col)
             cv.put(x + full, y, "▱" * (bar_w - full), FAINT)
             cv.put(x + bar_w, y, label, col, True)
         elif st.get("tokens"):
-            cv.put(x, y, cut(f"context ≈{round(st['tokens'] / 1000)}k", width - len(tail)), SUB)
+            cv.put(x, y, cut(f"context ≈{round(st['tokens'] / 1000)}k", width), SUB)
         else:
-            cv.put(x, y, cut("context —" if name else "", width - len(tail)), DIM)
-        if tail and width > len(tail) + 8:
-            cv.put(x + width - len(extra), y, extra, DIM)
+            cv.put(x, y, cut("context —" if name else "", width), DIM)
 
     def flash(self, node, now):
         """1 right when a packet lands on the node, fading to 0."""
@@ -1434,11 +1336,11 @@ def selftest():
                                 "text": "built the thing\nmore"}) + "\n")
         with open(os.path.join(TEAMS, "t", "t-b.session.json"), "w") as f:
             json.dump({"ts": time.time() + 0.2, "cleared": True, "sessions": ["s-1"]}, f)
-        v.agents.sessions, v.agents.spent = {"t-b": session_state("t-b")}, {"t-b": 3400000}
+        v.agents.sessions = {"t-b": session_state("t-b")}
         v.sel = 0
         shown = frame(later)
         assert states(later) == ["stuck", "done", "cleared"], states(later)
-        assert "cleared ✓" in shown and "built the thing" in shown and "Σ3.4M" in shown
+        assert "cleared ✓" in shown and "built the thing" in shown
         assert v.items[-1]["done"] and v.sel == 0
         v.key((3, v.rows[-1][0]))  # a click on a line of the feed opens that line: here the finished task
         assert v.modal and "session s-1" in frame(later) and "⎇ main@1" in frame(later)
@@ -1568,17 +1470,6 @@ def selftest():
         for size in ((164, 56), (40, 14), (20, 9)):
             assert v.render(*size, later)
         assert [ago(t) for t in (5, 600, 3700, 90000)] == ["just now", "10m", "1h 1m", "1d"] and session_state("nobody") == {}
-        # tokens used today: every answer once, though it takes several lines; yesterday's do not count
-        os.environ["CLAUDE_CONFIG_DIR"] = tmp
-        os.makedirs(os.path.join(tmp, "projects", "p"))
-        today = datetime.now().astimezone().replace(hour=12).isoformat()
-        with open(os.path.join(tmp, "projects", "p", "s-1.jsonl"), "w") as f:
-            for stamp, mid, n in ((today, "m1", 1), (today, "m1", 5), (today, "m2", 7), ("2020-01-01T00:00:00Z", "m0", 9)):
-                f.write(json.dumps({"timestamp": stamp, "message": {"id": mid, "usage": {
-                    "input_tokens": 1, "cache_read_input_tokens": 1000, "output_tokens": n}}}) + "\n")
-        meter = Spent()
-        assert meter.today(["s-1", "gone"]) == meter.today(["s-1"]) == 2014
-        del os.environ["CLAUDE_CONFIG_DIR"]
         assert [short(n) for n in (12, 2014, 999600, 3400000)] == ["12", "2k", "1.0M", "3.4M"]
         # how much an agent has changed: new and staged files count too; the index is not touched, the agent may be committing
         def sh(cwd, script):
@@ -1660,24 +1551,13 @@ def selftest():
         assert len(reports) == 2 and reports[1][-1] == "ctx=◑ 50%" and reports[1][-3] == "branch=", reports
         with open(status_path("w9:p9")) as f:
             assert json.load(f)["ctx"] == 50
-        # with the name of the agent: who it is and what its session has used, counted on from where the last call stopped
-        os.environ.update(HERDR_PANE_ID="w9:p9", CLAUDE_CONFIG_DIR=tmp)
-        subprocess.run = lambda args, **kw: real_run(["true"] if args[0] == HERDR else args, **kw)
-        try:
-            for name, more in (("t-lead", None), ("t-a", ("m0", 100007)), ("t-a", ("m3", 1000000))):
-                if more:
-                    with open(os.path.join(tmp, "projects", "p", "s-1.jsonl"), "a") as f:
-                        f.write(json.dumps({"message": {"id": more[0], "usage": {"output_tokens": more[1]}}}) + "\n")
-                out = io.StringIO()
-                with contextlib.redirect_stdout(out):
-                    statusline({"session_id": "s-1", "workspace": {"current_dir": tmp}, "model": {"display_name": "Opus"}}, "t", name)
-                calls.append(out.getvalue().strip())
-        finally:
-            subprocess.run = real_run
-            del os.environ["HERDR_PANE_ID"], os.environ["CLAUDE_CONFIG_DIR"]
-        # s-1 has 1006 + 1008 + 1010 tokens in three answers; the next line belongs to the last of them and replaces it
-        assert calls[-3:] == ["t-lead, lead of t · Σ3k this session · Opus", "t-a, team t · Σ102k this session · Opus",
-                              "t-a, team t · Σ1.1M this session · Opus"], calls[-3:]
+        # with the name of the agent: who it is
+        for name in ("t-lead", "t-a"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                statusline({"workspace": {"current_dir": tmp}, "model": {"display_name": "Opus"}}, "t", name)
+            calls.append(out.getvalue().strip())
+        assert calls[-2:] == ["t-lead, lead of t · Opus", "t-a, team t · Opus"], calls[-2:]
         with open(WINDOWS, "w") as f:
             json.dump({"claude-opus-5-5[1m]": 1000000}, f)
         assert window_of("claude-opus-5-5") == 1000000 and window_of("claude-haiku-5-5") is None
