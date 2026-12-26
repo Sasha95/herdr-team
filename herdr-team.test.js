@@ -32,13 +32,13 @@ esac
 `,
     { mode: 0o755 },
   );
-  const runIn = (input, extra, ...args) =>
+  const runIn = (input, { cwd = home, ...extra }, ...args) =>
     execFileSync("sh", [self, ...args], {
       env: {
         ...process.env, HOME: home, XDG_STATE_HOME: path.join(home, "state"), HERDR_BIN_PATH: fake, TZ: "UTC",
         CLAUDE_CONFIG_DIR: "", CLAUDE_CODE_SESSION_ID: "", HERDR_TEAM_CLEAR_DELAY: "0", ...extra,
       },
-      cwd: home,
+      cwd,
       input,
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
@@ -88,16 +88,19 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   // every teammate may message and wait for each of the others; the lead (first line) may also list the teams
   assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), ...own("app", "web"), `Bash(${self} --teams)`]);
   assert.deepStrictEqual(allow("app", "worker.settings.json"), [...may("web", "api"), ...own("app", "worker")]);
-  // the hooks that note a new session and clear a finished one
+  // the hooks that note a new session, keep the summary of a compacted one and clear a finished one
   const { hooks } = JSON.parse(read("app", "worker.settings.json"));
   assert.deepStrictEqual(hooks, {
     SessionStart: [{ matcher: "startup|clear", hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-start 'app' 'worker'` }] }],
+    PreCompact: [{ hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-compact 'app' 'worker'` }] }],
+    PostCompact: [{ hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-compact 'app' 'worker'` }] }],
     Stop: [{ hooks: [{ type: "command", async: true, timeout: 60, command: `'${self}' --hook-stop 'app' 'worker'` }] }],
   });
   // the graph's status line reports branch and context use of every teammate
-  const statusLine = { type: "command", command: `python3 '${home}/.claude/hooks/agent-graph.py' statusline` };
-  assert.deepStrictEqual(JSON.parse(read("app", "worker.settings.json")).statusLine, statusLine);
-  assert.deepStrictEqual(JSON.parse(read("app", "web.settings.json")).statusLine, statusLine);
+  for (const name of ["worker", "web"]) {
+    const command = `python3 '${home}/.claude/hooks/agent-graph.py' statusline 'app' '${name}'`;
+    assert.deepStrictEqual(JSON.parse(read("app", name + ".settings.json")).statusLine, { type: "command", command });
+  }
   assert.strictEqual(read("app", "team.tsv"), `web\t${home}/web\tNext.js frontend: pages, components\napi\t${home}/api\tNode.js API\nworker\t${home}/worker\tBackground jobs\n`);
   const web = read("app", "web.md");
   assert.ok(web.startsWith(`You are agent "web" in the Herdr agent team "app". Your project: ${home}/web — Next.js frontend: pages, components.\n`));
@@ -176,6 +179,70 @@ const bash = (id, command) => ({ type: "assistant", timestamp: "2026-12-25T10:02
 const result = (id, content, is_error = false) => ({ type: "user", timestamp: "2026-12-25T10:03:00Z", message: { content: [{ type: "tool_result", tool_use_id: id, content, is_error }] } });
 const jsonl = (file, lines) => fs.writeFileSync(file, lines.map((l) => JSON.stringify(l) + "\n").join(""));
 
+test("the user clears an agent's context: it writes down what is open and starts from that", () => {
+  const { home, run, runIn, teamFile, read, state } = setup();
+  run(teamFile("app", app));
+  const status = (s) => fs.writeFileSync(path.join(home, "status"), s);
+  const calls = () => fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n").filter((c) => c.startsWith("agent prompt"));
+  const start = (name, source, id) => runIn(JSON.stringify({ source, session_id: id }), {}, "--hook-start", "app", name);
+  start("web", "startup", "s1");
+  const before = JSON.parse(read("app", "web.session.json")).ts;
+
+  status("working"); // at any time
+  assert.strictEqual(run("--clear", "app", "web"), "");
+  assert.match(calls()[0], /^agent prompt web \[herdr-team\] The user is clearing your context\. /);
+  const command = `${self} --done app web --open "<summary>"`;
+  assert.ok(calls()[0].includes(command), "the agent gets the command to run");
+  assert.ok(JSON.parse(read("app", "web.settings.json")).permissions.allow.some((p) => command.startsWith(p.slice(5, -3))));
+
+  const saved = runIn("", { CLAUDE_CODE_SESSION_ID: "s1" }, "--done", "app", "web", "--open", "CSV export: waiting for api");
+  assert.match(saved, /End your turn now/); // the lead's too
+  runIn("", { CLAUDE_CODE_SESSION_ID: "s9" }, "--done", "app", "api", "Added POST /exports");
+  assert.match(run("--journal", "app"), /web · session s1 · not finished: the user cleared the session\nCSV export/);
+  const lead = start("web", "clear", "s2");
+  assert.ok(lead.includes("CSV export") && lead.includes("Added POST") && lead.includes("Your own latest entry above is work that is not finished"));
+  // the graph: it still waits for what it was waiting for
+  assert.deepStrictEqual(JSON.parse(read("app", "web.session.json")), { ts: before, cleared: true, sessions: ["s1", "s2"] });
+
+  runIn("", { CLAUDE_CODE_SESSION_ID: "s9" }, "--done", "app", "api", "--open", "Half of the tests");
+  assert.match(start("api", "clear", "s10"), /^Your work that is not finished, written down in an earlier session[^]*Half of the tests/);
+  assert.ok(JSON.parse(read("app", "api.session.json")).ts > before);
+
+  const fails = (...args) => {
+    try {
+      run("--clear", ...args);
+    } catch (e) {
+      return e.stderr.trim();
+    }
+  };
+  status("idle");
+  assert.strictEqual(fails("app", "web"), "its context is clean already");
+  assert.match(fails("app", "nobody"), /no agent "nobody"/);
+  status("");
+  assert.strictEqual(fails("app", "worker"), "it is not running");
+  assert.strictEqual(calls().length, 1);
+  assert.ok(fs.existsSync(state("app", "journal.jsonl")));
+});
+
+test("the summary of a compacted session goes to the journal", () => {
+  const { run, runIn, teamFile, read } = setup();
+  run(teamFile("app", app));
+  const hook = (input) => runIn(JSON.stringify({ session_id: "s1", trigger: "auto", ...input }), {}, "--hook-compact", "app", "web");
+  assert.match(hook({ custom_instructions: null }), /^Begin the summary with a part for the team journal, between <journal> and <\/journal>: .* "path: what changed there and why"\.\n$/);
+  assert.throws(() => read("app", "journal.jsonl"));
+
+  const last = () => JSON.parse(read("app", "journal.jsonl").trim().split("\n").at(-1));
+  assert.strictEqual(hook({ compact_summary: "<analysis><journal>a draft</journal></analysis>\n<summary><journal>\nCSV export: waiting for api\nNext: \"the button\"\n</journal>\n1. Primary request" }), "");
+  const { ts, ...entry } = last();
+  assert.ok(ts > 1e9);
+  assert.deepStrictEqual(entry, { agent: "web", session: "s1", branch: "", dirty: false, text: 'CSV export: waiting for api\nNext: "the button"', open: "compacted" });
+  assert.match(run("--journal", "app"), /web · session s1 · not finished: the context was compacted\nCSV export/);
+  hook({ compact_summary: "No such part. " + "x".repeat(5000) }); // the summary itself, cut
+  assert.ok(last().text.startsWith("No such part. xxx") && last().text.length === 3001);
+  hook({ compact_summary: " " });
+  assert.strictEqual(read("app", "journal.jsonl").trim().split("\n").length, 2);
+});
+
 test("an old session is read in short or by a word, and only if a journal knows it", () => {
   const { home, run, runIn, teamFile } = setup();
   run(teamFile("app", app));
@@ -227,8 +294,57 @@ test("the session is cleared only when the turn ended with a recorded task", () 
   assert.ok(!cleared("api", [...finished, bash("b", "ls"), result("b", "")]));
   assert.ok(!cleared("api", []));
 
+  // the user asked to clear it: the lead too, and whatever still runs in the background
+  const open = (name) => [...finished.slice(0, 3), bash("d", `${self} --done app ${name} --open "stopped at the tests"`), result("d", "Saved"), answer("Ok.")];
+  assert.ok(cleared("web", open("web")));
+  assert.ok(cleared("api", open("api"), { background_tasks: [{ status: "running" }] }));
+  assert.ok(!cleared("web", [...open("web"), said("one more thing"), answer("What?")]));
+
   // a turn in a cleared session uses it: the graph stops showing it as cleared
   runIn('{"source":"clear","session_id":"s1"}', {}, "--hook-start", "app", "api");
   cleared("api", [said("hi"), answer("hi")]);
   assert.strictEqual(JSON.parse(read("app", "api.session.json")).cleared, false);
+});
+
+test("without a file: the team of this folder, its lead goes on with its latest conversation", () => {
+  const { home, run, runIn, teamFile, state } = setup();
+  for (const d of ["cards/web", "cards/bff", "other"]) fs.mkdirSync(path.join(home, d), { recursive: true });
+  const here = (dir) => runIn("", { cwd: path.join(home, dir), HERDR_ENV: "1" });
+  const status = (dir) => {
+    try {
+      here(dir);
+    } catch (e) {
+      return [e.status, e.stderr];
+    }
+  };
+  assert.deepStrictEqual(status("cards")[0], 3); // no team is known here
+
+  // a file named after the folder
+  fs.writeFileSync(path.join(home, "cards", "cards.txt"), "cards ~/cards Cards: the lead\nweb ~/cards/web Frontend\nbff ~/cards/bff Backend for it\n");
+  const out = here("cards");
+  assert.match(out, /^cards: agent_started .*\nweb: agent_started .*\nbff: agent_started .*\n$/);
+  const calls = () => fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n");
+  assert.strictEqual(calls().at(-1), "agent focus cards");
+
+  // the file is gone: the team is known by the folder of its lead; the lead resumes, the others start clean
+  fs.rmSync(path.join(home, "cards", "cards.txt"));
+  runIn('{"source":"startup","session_id":"s1"}', {}, "--hook-start", "cards", "cards");
+  runIn('{"source":"startup","session_id":"s2"}', {}, "--hook-start", "cards", "web");
+  fs.mkdirSync(path.join(home, ".claude", "projects", "p"), { recursive: true });
+  for (const s of ["s1", "s2"]) fs.writeFileSync(path.join(home, ".claude", "projects", "p", s + ".jsonl"), "");
+  fs.rmSync(path.join(home, "calls"));
+  here("cards");
+  const starts = calls().filter((c) => c.startsWith("agent start"));
+  assert.deepStrictEqual(starts.map((c) => c.split(" -- ")[1].split(" ").slice(0, 2).join(" ")), [
+    "--resume s1", "--append-system-prompt-file " + state("cards", "web.md"), "--append-system-prompt-file " + state("cards", "bff.md"),
+  ]);
+  assert.strictEqual(status("other")[0], 3);
+
+  // no lead in this folder itself, but all the projects are in it
+  fs.mkdirSync(path.join(home, "shop", "web"), { recursive: true });
+  fs.mkdirSync(path.join(home, "shop", "api"), { recursive: true });
+  run(teamFile("store", "shop-web ~/shop/web Frontend\nshop-api ~/shop/api API\n"));
+  assert.match(here("shop"), /^shop-web: /);
+  run(teamFile("store2", "s2-web ~/shop/web Frontend\n"));
+  assert.match(status("shop")[1], /several teams here[^]*store\nstore2/);
 });

@@ -1,0 +1,15 @@
+# The window with an agent's changes: the team graph opens it on a click on the agent. install.sh links it to Herdr.
+id = "herdr-team"
+name = "herdr-team"
+version = "0.1.0"
+min_herdr_version = "0.9.3"
+description = "The git diff of an agent, in a popup over the team graph"
+platforms = ["linux", "macos"]
+
+[[panes]]
+id = "changes"
+title = " git diff · Esc or ✕ to close "
+placement = "popup"
+width = "88%"
+height = "84%"
+command = ["sh", "-c", 'exec python3 "$HERDR_PLUGIN_ROOT/diff-window.py"']
