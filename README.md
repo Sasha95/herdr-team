@@ -76,7 +76,7 @@ To start a team from its folder, run `herdr-team` there without a file:
 cd ~/cards && herdr-team
 ```
 
-It starts the lead with the graph and all the members, and shows the lead. The team is looked up in this order:
+It shows the lead with the graph right away, while all the agents start at the same time. What came of each start is in `~/.local/state/herdr-team/TEAM/start.log`. The team is looked up in this order:
 1. a team file named after the folder: `~/cards/cards.txt`;
 2. a team started before whose lead has its project in this folder;
 3. a team started before with all its projects inside this folder.

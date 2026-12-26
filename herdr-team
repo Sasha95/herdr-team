@@ -235,11 +235,11 @@ if [ $# -gt 0 ]; then
   team=$1
   label=$(basename "$team" .txt)
 else
-  here=$(pwd -P)
-  label=$(basename "$here")
-  team=$here/$label.txt
+  folder=$(pwd -P)
+  label=$(basename "$folder")
+  team=$folder/$label.txt
   if [ ! -f "$team" ]; then
-    label=$(team_here "$here")
+    label=$(team_here "$folder")
     case $label in
     "") echo "herdr-team: no team here: neither $team nor a team started before with its lead in this folder" >&2; exit 3 ;;
     *"
@@ -307,7 +307,26 @@ The message may span several lines. It arrives even if the agent is busy: it wil
 EOF
 }
 
-printf '%s\n' "$members" | while IFS=$tab read -r name path role; do
+# without a file the user goes to the lead, in this terminal unless it is in Herdr already
+here=false attach=false
+if [ $# -eq 0 ]; then
+  here=true
+  if [ "$HERDR_ENV" != 1 ] && [ -t 0 ] && [ -t 1 ]; then attach=true; : > "$dir/start.log"; fi
+fi
+
+# start NAME PANE PATH SESSION: Claude Code in the pane, going on with SESSION if there is one
+start() {
+  # a fresh shell takes a moment before it accepts a command
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    out=$("$herdr" agent start "$1" --kind claude --pane "$2" -- ${4:+--resume "$4"} \
+      --append-system-prompt-file "$dir/$1.md" --settings "$dir/$1.settings.json" </dev/null 2>&1)
+    case $out in *agent_pane_busy*) sleep 1 ;; *) break ;; esac
+  done
+  echo "$1: $(printf '%s' "$out" | jq -r '.result.type // .error.message' 2>/dev/null) ($2, $3)"
+}
+
+# the tabs are made one by one, the agents in them start at the same time
+printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
   rules "$name" "$path" "$role" > "$dir/$name.md"
   # auto mode blocks messages to other agents ("Unsanctioned Communication"): allow them, to teammates only,
   # and for the lead also to the other teams' leads and the team list; the journal is open to all. With the graph installed, its status line
@@ -331,18 +350,19 @@ printf '%s\n' "$members" | while IFS=$tab read -r name path role; do
       > "$dir/$name.settings.json"
   if "$herdr" api snapshot </dev/null | jq -e --arg n "$name" 'any(.result.snapshot.agents[]; .name == $n)' >/dev/null; then
     echo "$name: already running"
+    if $here && $leads_team; then "$herdr" agent focus "$name" </dev/null >/dev/null 2>&1; fi
     continue
   fi
   # one workspace per team, a tab per teammate, the pane named after the project folder:
   # the sidebar shows "team · teammate · folder"
   ws=$("$herdr" workspace list </dev/null | jq -r --arg l "$label" 'first(.result.workspaces[]? | select(.label == $l)) | .workspace_id')
   if [ -n "$ws" ]; then
-    pane=$("$herdr" tab create --workspace "$ws" --cwd "$path" --label "$name" --no-focus </dev/null | jq -r '.result.root_pane.pane_id // empty')
+    created=$("$herdr" tab create --workspace "$ws" --cwd "$path" --label "$name" --no-focus </dev/null)
   else
     created=$("$herdr" workspace create --cwd "$path" --label "$label" --no-focus </dev/null)
-    pane=$(printf '%s' "$created" | jq -r '.result.root_pane.pane_id // empty')
     "$herdr" tab rename "$(printf '%s' "$created" | jq -r '.result.tab.tab_id')" "$name" </dev/null >/dev/null
   fi
+  pane=$(printf '%s' "$created" | jq -r '.result.root_pane.pane_id // empty')
   [ -n "$pane" ] || { echo "$name: could not create a tab in $path"; continue; }
   "$herdr" pane rename "$pane" "$(basename "$path")" </dev/null >/dev/null
   # the lead goes on with its latest conversation, which is cleared only by the user; the others start clean, from the journal
@@ -351,19 +371,18 @@ printf '%s\n' "$members" | while IFS=$tab read -r name path role; do
     last=$(jq -r '.sessions[-1]? // empty' "$dir/$name.session.json" 2>/dev/null)
     for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$last.jsonl"; do [ -n "$last" ] && [ -f "$f" ] && resume=$last; done
   fi
-  # a fresh shell takes a moment before it accepts a command
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    out=$("$herdr" agent start "$name" --kind claude --pane "$pane" -- ${resume:+--resume "$resume"} \
-      --append-system-prompt-file "$dir/$name.md" --settings "$dir/$name.settings.json" </dev/null 2>&1)
-    case $out in *agent_pane_busy*) sleep 1 ;; *) break ;; esac
-  done
-  echo "$name: $(printf '%s' "$out" | jq -r '.result.type // .error.message' 2>/dev/null) ($pane, $path)"
-  # the lead gets the team graph on its right
-  if [ "$name" = "$lead" ] && [ -f "$graph" ] && printf '%s' "$out" | grep -q agent_started; then
-    g=$("$herdr" pane split --pane "$pane" --direction right --no-focus </dev/null | jq -r '.result.pane.pane_id // empty')
-    [ -n "$g" ] && "$herdr" pane run "$g" "python3 '$graph' --team '$label'" </dev/null >/dev/null
+  # the lead gets the team graph on its right, even if it stops at a question of Claude Code, and is shown at once
+  if $leads_team; then
+    if [ -f "$graph" ]; then
+      g=$("$herdr" pane split --pane "$pane" --direction right --no-focus </dev/null | jq -r '.result.pane.pane_id // empty')
+      [ -n "$g" ] && "$herdr" pane run "$g" "python3 '$graph' --team '$label'" </dev/null >/dev/null
+    fi
+    if $here; then "$herdr" tab focus "$(printf '%s' "$created" | jq -r '.result.tab.tab_id')" </dev/null >/dev/null 2>&1; fi
   fi
+  if $attach; then start "$name" "$pane" "$path" "$resume" >> "$dir/start.log" 2>&1 &
+  else start "$name" "$pane" "$path" "$resume" & fi
 done
+$attach || wait; }
 
 # the other teams' leads may now message this team's lead (a running lead picks it up when restarted)
 printf '%s\n' "$leads" | while IFS=$tab read -r t l; do
@@ -374,9 +393,6 @@ printf '%s\n' "$leads" | while IFS=$tab read -r t l; do
     printf '%s\n' "$new" > "$f"
 done
 
-# started from the folder of the team: show its lead
-if [ $# -eq 0 ]; then
-  "$herdr" agent focus "$lead" </dev/null >/dev/null 2>&1
-  if [ "$HERDR_ENV" != 1 ] && [ -t 0 ] && [ -t 1 ]; then exec "$herdr"; fi
-fi
+# the user watches the agents start; what came of it is in start.log
+if $attach; then exec "$herdr"; fi
 exit 0
