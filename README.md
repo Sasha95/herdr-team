@@ -121,7 +121,11 @@ A long session is expensive: Claude Code sends the whole conversation with every
 3. You find a bug and write to the lead. The lead looks it up in the journal and forwards your words, the summary and the session ID to the agent.
 4. The agent starts from the summary. If it doesn't understand the problem or its fix didn't work, it reads the old session by its ID: the whole conversation in short, or only the parts with a given word. The old context is not loaded back.
 
-The lead's session is not cleared. If you clear it yourself, it starts with the latest ten entries of the journal.
+The lead's session is not cleared after a task. It collects the context of all tasks, so clear it yourself from time to time.
+
+**Clearing any agent yourself.** Pick it in the [team graph](#team-graph) and press `c`, then `Enter`, at any time (or run `herdr-team --clear app web`). The agent first writes down in the journal what is open, who does what, what is decided and what comes next, then its session is cleared and the new one starts with that entry; the lead also gets the latest entries of the whole team. An agent in the middle of a task stops it. After the clearing it does not go on by itself: write to it. If it was waiting for a reply, the graph still shows that, and the reply reaches the new session.
+
+**Compaction.** When Claude Code compacts the context of an agent by itself or on `/compact`, a hook puts the summary that Claude Code has written into the journal, so nothing depends on the agent remembering to do it. Such entries, like those before a manual clearing, are marked `not finished`.
 
 You can read the journal too:
 
@@ -129,12 +133,13 @@ You can read the journal too:
 herdr-team --journal app            # the latest 20 tasks
 herdr-team --journal app export     # all tasks that mention "export"
 herdr-team --session <id> export    # what the old session says about it
+herdr-team --clear app web          # have web write down what is open, then clear its session
 ```
 
 A session is not cleared if:
 - the agent ended its turn without recording a task: it waits for another agent or for you;
 - a new message came after the record, or the agent went on working;
-- a command it started is still running in the background.
+- a command it started is still running in the background (this does not stop a clearing you have asked for).
 
 Claude Code deletes old sessions, after 30 days by default (`cleanupPeriodDays`). The summary stays in the journal. `--session` opens only sessions from the journals.
 
@@ -163,8 +168,8 @@ Without `--settings` the permissions are lost and the session is no longer clear
 - An agent gets the team roster at startup. If you add a member, the new agent knows everyone, but the agents already running don't learn about it. To let them know, close them and run `herdr-team` again: the agents start with a clean context.
 - Agent names in herdr are shared by all teams: two `web` agents in different teams conflict.
 - When a new team starts, the leads of teams already running get permission to write to its lead. In testing, a lead that was already running replied to the new team without a restart. The team list in their prompt goes stale; they get a fresh one from `herdr-team --teams`.
-- After an update of herdr-team, run `./install.sh` and restart the agents: those already running don't record tasks and are not cleared.
-- `/clear` is typed into the agent's pane. If you are typing there at that very moment, it is added to your text.
+- After an update of herdr-team, run `./install.sh`, then `herdr-team` again, and restart the graph and the agents: those already running keep their old rules, hooks and status line.
+- `/clear` and messages from the graph are typed into the agent's pane. If you are typing there at that very moment, they are added to your text.
 - An agent gets the rules at startup. Running `herdr-team` again updates the files, but agents already running see the new rules only after a restart (see [Files and restarting](#files-and-restarting)).
 
 ## Multiple teams
@@ -213,10 +218,12 @@ python3 ~/.claude/hooks/agent-graph.py open --team search
  │ 4 files +23 −3 committed│  │ 3 files +48 −12         │  │ no changes              │
  │ ▱▱▱▱▱▱▱▱▱▱ 4%     Σ3.4M │  │ ▰▰▰▰▰▰▱▱▱▱ 63%    Σ8.1M │  │ ▰▰▱▱▱▱▱▱▱▱ 22%    Σ640k │
  ╰─────────────────────────╯  ╰─────────────────────────╯  ╰─────────────────────────╯
- ── messages, ✓ finished tasks ────────────────── git diff: d, a number or a click
+ ── messages, ✓ finished tasks ─────────────────────────────────────────────────────
  16:57:55     api  ✓ done    Added POST /exports Asked by: web, for the CSV export…
  17:25:35     web ━▶ worker  The CSV comes out empty, see the journal entry
  17:34:35  worker ━▶ mobile  Which columns does the app expect?
+
+ web  d - git diff   m - message   c - clear context   ←→ 1-4 - another agent   q - quit
 ```
 
 In this example, `api` has finished its task and its session is cleared, `web` waits for `worker`, and `worker` waits for `mobile`.
@@ -236,12 +243,16 @@ In this example, `api` has finished its task and its session is cleared, `web` w
 | `not running` | dashed | no such agent in herdr |
 
 - An arrow goes from the agent that waits to the one it waits for, with the time on it. It turns from blue to red over 15 minutes, or at once if the agent is stuck. Two agents that wait for each other have an arrow at both ends.
-- To open an agent's [git diff](#git-diff-of-an-agent), press `d`: the lead is picked from the start, `←→` or `Tab` pick another agent (thick frame). Or press the agent's number, or click it. The keys work while the graph's pane is focused.
+- One agent is always picked (thick frame), at first the lead. `←→`, `Tab` or the agent's number pick another. The bottom line shows what the keys do for it; they work while the graph's pane is focused, in a Russian layout too:
+  - `d`, `Enter`, its number once more, or a click on any agent: its [git diff](#git-diff-of-an-agent);
+  - `m`: write to it without leaving the graph. Type the message in the bottom line, `Enter` sends it, `Esc` drops it. The agent gets it as a message from you; a busy one reads it after its current step;
+  - `c`: [clear its context](#journal-and-clean-sessions), after a question. At 75% the node starts to blink `⚠ clear context`: Claude Code compacts a 200k context at about 83%;
+  - `x`: stop an agent that is working, like `Esc` in its own pane. Its context stays, so you can go on with `m`.
 - A click on a line of the feed opens that line: a message, or the whole summary of a finished task. To select text in this pane, hold Shift (Option in some macOS terminals).
-- Under the agent's task are its branch (`⎇ main`) and a bar showing how full its context is (`▰▰▰▱▱ 52%`: green, yellow, orange, red near 90%). The percentage comes from the status line that `herdr-team` sets up for each agent of the team. Until that status line is working (the agent was started before it), the graph takes the branch from git and the context size from the transcript, divided by the model's window as already reported by any status line (`~/.local/state/herdr-agent-graph/windows.json`): `≈28%`. If the window is not known yet, it shows tokens (`context ≈101k`). `Σ5.2M` is how many tokens the agent has used today in all its sessions of this team, subagents included. Cached input counts in full, though it uses up your limits much more slowly, so compare agents with each other rather than with the limit. The agent's status line shows the same: `⎇ main · ◑ 52% · Opus`.
+- Under the agent's task are its branch (`⎇ main`) and a bar showing how full its context is (`▰▰▰▱▱ 52%`: green, yellow, orange, red near 90%). The percentage comes from the status line that `herdr-team` sets up for each agent of the team. Until that status line is working (the agent was started before it), the graph takes the branch from git and the context size from the transcript, divided by the model's window as already reported by any status line (`~/.local/state/herdr-agent-graph/windows.json`): `≈28%`. If the window is not known yet, it shows tokens (`context ≈101k`). `Σ5.2M` is how many tokens the agent has used today in all its sessions of this team, subagents included. Cached input counts in full, though it uses up your limits much more slowly, so compare agents with each other rather than with the limit. The agent's status line shows who it is, the same branch and context, and the tokens used in its current session: `web, lead of app · ⎇ main · ◑ 52% · Σ640k this session · Opus`.
 - Between them is how much the agent has changed: `4 files +23 −3`, new files included. While there are uncommitted changes, only they are counted; when everything is committed, it is what the branch has added to the main one, marked `committed`. `⚠ 4 files +23 −3 also web` means that `web` has changed some of the same files in another worktree of the same repository: expect a conflict. For agents that work in one folder this can't be told, git doesn't know whose change it is.
 - Each message travels as a dot from sender to recipient, with the first words of its text.
-- At the bottom is the feed of messages and finished tasks: `↑↓` or the wheel to select, `Enter` to read in full, `Esc` to go back, `q` to quit.
+- Below is the feed of messages and finished tasks: `↑↓` or the wheel to select, `Enter` to read in full, `Esc` to go back, `q` to quit. `◌ open` is unfinished work written down before a clearing or at a compaction.
 
 The same hook writes the messages to the log, only for messages between agents of herdr-team teams. A message to another team goes into the logs of both teams. The hook logs the send attempt, so the graph counts the same text repeated within 90 seconds as one message.
 

@@ -3,15 +3,20 @@
 # forwards tasks that belong to another project and hands joint work over with context.
 # The first teammate is the team lead: the only one who talks to other teams, through their leads.
 # A finished task goes to the team journal and the teammate's session is cleared; the lead's is not.
+# The user may clear any of them at any time: the agent first writes down in the journal what is open. The same goes to the
+# journal when Claude Code compacts a session.
 # usage: herdr-team TEAM_FILE                    start the team
 #        herdr-team                              start the team of this folder and go to its lead (exit status 3: no team here)
 #        herdr-team --teams                      list the teams started on this machine, lead first
 #        herdr-team --journal TEAM [WORD]        finished tasks: the latest 20, or all that mention WORD
 #        herdr-team --session ID [WORD]          a session from a journal in short, or the parts that mention WORD
+#        herdr-team --clear TEAM NAME            have the agent write down what is open, then clear its session
 # used by the agents and their hooks:
-#        herdr-team --done TEAM NAME "SUMMARY"   write a finished task to the journal (or SUMMARY on stdin)
+#        herdr-team --done TEAM NAME [--open] "SUMMARY"   write a finished task to the journal (or SUMMARY on stdin);
+#                                                --open: not finished, the user is clearing the session
 #        herdr-team --hook-start TEAM NAME       SessionStart: note the new session, show the latest finished work
-#        herdr-team --hook-stop TEAM NAME        Stop: clear the session if the turn ended with --done
+#        herdr-team --hook-compact TEAM NAME     PreCompact: what to put in the summary; PostCompact: write it to the journal
+#        herdr-team --hook-stop TEAM NAME        Stop: clear the session if the turn ended with --done, the lead's with --open
 # TEAM_FILE: one teammate per line, NAME PATH ROLE (# starts a comment), as many as you like, e.g.
 #   web     ~/app/web     Next.js frontend: pages, components, API calls
 #   api     ~/app/api     Node.js API: the HTTP API the frontend uses
@@ -41,7 +46,19 @@ teammate() { [ -f "$root/$1/team.tsv" ] && cut -f1 "$root/$1/team.tsv" | grep -q
 is_lead() { [ "$(head -n 1 "$root/$1/team.tsv" | cut -f1)" = "$2" ]; }
 # entries: journal lines on stdin as text
 entries() {
-  jq -r '"\(.ts | strflocaltime("%Y-%m-%d %H:%M")) · \(.agent)\(if .branch != "" then " · " + .branch else "" end) · session \(if .session != "" then .session else "unknown" end)\n\(.text)\n"'
+  jq -r '"\(.ts | strflocaltime("%Y-%m-%d %H:%M")) · \(.agent)\(if .branch != "" then " · " + .branch else "" end) · session \(if .session != "" then .session else "unknown" end)\(if .open == "compacted" then " · not finished: the context was compacted" elif .open then " · not finished: the user cleared the session" else "" end)\n\(.text)\n"'
+}
+# what_is_open: what an entry about unfinished work says
+what_is_open="what was asked and what is still open; what is done; decisions and their reasons; who does what and whom you wait for; commands still running in the background; the next step; then the main files, one per line as \"path: what changed there and why\""
+# record TEAM NAME SESSION OPEN TEXT: a journal entry. OPEN is empty for a finished task, else what cut it short: cleared, compacted
+record() {
+  branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+  [ -z "$branch" ] || branch="$branch@$(git rev-parse --short HEAD 2>/dev/null)"
+  dirty=false
+  [ -z "$(git status --porcelain 2>/dev/null | head -n 1)" ] || dirty=true
+  jq -cn --argjson dirty "$dirty" --arg agent "$2" --arg session "$3" --arg open "$4" --arg branch "$branch" --arg text "$5" \
+    '{ts: (now * 1000 | floor / 1000), agent: $agent, session: $session, branch: $branch, dirty: $dirty, text: $text}
+      + if $open != "" then {open: $open} else {} end' >> "$root/$1/journal.jsonl"
 }
 
 case $1 in
@@ -51,18 +68,29 @@ case $1 in
   ;;
 --done)
   teammate "$2" "$3" || { echo "herdr-team: no agent \"$3\" in team \"$2\"" >&2; exit 1; }
-  if [ $# -ge 4 ]; then text=$4; else text=$(cat); fi
+  team=$2 name=$3 open=
+  shift 3
+  if [ "$1" = --open ]; then open=cleared; shift; fi
+  if [ $# -gt 0 ]; then text=$1; else text=$(cat); fi
   [ -n "$(printf '%s' "$text" | tr -d '[:space:]')" ] || { echo "herdr-team: the summary is empty" >&2; exit 1; }
-  branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
-  [ -z "$branch" ] || branch="$branch@$(git rev-parse --short HEAD 2>/dev/null)"
-  dirty=false
-  [ -z "$(git status --porcelain 2>/dev/null | head -n 1)" ] || dirty=true
-  jq -cn --argjson dirty "$dirty" --arg agent "$3" --arg session "$CLAUDE_CODE_SESSION_ID" --arg branch "$branch" --arg text "$text" \
-    '{ts: (now * 1000 | floor / 1000), agent: $agent, session: $session, branch: $branch, dirty: $dirty, text: $text}' \
-    >> "$root/$2/journal.jsonl" || exit 1
-  if is_lead "$2" "$3"; then echo "Saved to the team journal."
+  record "$team" "$name" "$CLAUDE_CODE_SESSION_ID" "$open" "$text" || exit 1
+  if is_lead "$team" "$name" && [ -z "$open" ]; then echo "Saved to the team journal."
   else echo "Saved to the team journal. End your turn now: the session is cleared right after it."; fi
   exit 0
+  ;;
+--clear)
+  teammate "$2" "$3" || { echo "no agent \"$3\" in team \"$2\"" >&2; exit 1; }
+  case $("$herdr" agent get "$3" </dev/null 2>/dev/null | jq -r '.result.agent.agent_status // empty') in
+  "") echo "it is not running" >&2; exit 1 ;;
+  idle | done)
+    [ "$(jq -r '.cleared' "$root/$2/$3.session.json" 2>/dev/null)" != true ] || { echo "its context is clean already" >&2; exit 1; } ;;
+  esac
+  out=$("$herdr" agent prompt "$3" "[herdr-team] The user is clearing your context. Don't start or continue any work: write down everything you will need to go on with an empty memory. Do it with the last command of this turn, even if nothing is open or rule 7 says to wait: $self --done $2 $3 --open \"<summary>\". Up to fifteen lines: $what_is_open. Then end your turn: the session is cleared right after it." </dev/null 2>&1) && exit 0
+  case $out in
+  *agent_blocked*) echo "it is waiting for your decision, answer it first" >&2 ;;
+  *) printf '%s' "$out" | jq -r '.error.message // .' 2>/dev/null | grep . >&2 || printf '%s\n' "$out" >&2 ;;
+  esac
+  exit 1
   ;;
 --journal)
   [ -f "$root/$2/team.tsv" ] || { echo "herdr-team: no such team: $2" >&2; exit 1; }
@@ -113,21 +141,39 @@ case $1 in
 --hook-start)
   teammate "$2" "$3" || exit 0
   input=$(cat)
-  # for the team graph: a new session waits for nobody; all its sessions, to count the tokens they used
-  state=$root/$2/$3.session.json
-  old=$(jq -c '.sessions // []' "$state" 2>/dev/null)
-  printf '%s' "$input" | jq -c --argjson old "${old:-[]}" \
-    '{ts: now, cleared: (.source == "clear"), sessions: ($old - [.session_id] + [.session_id] | .[-50:])}' > "$state"
   journal=$root/$2/journal.jsonl
+  last=$(jq -c --arg n "$3" 'select(.agent == $n)' "$journal" 2>/dev/null | tail -n 1)
+  open=$(printf '%s' "${last:-null}" | jq '.open? != null')
+  # for the team graph: a new session waits for nobody, unless the old one was cleared with its work open;
+  # all its sessions, to count the tokens they used
+  state=$root/$2/$3.session.json
+  old=$(jq -c . "$state" 2>/dev/null)
+  printf '%s' "$input" | jq -c --argjson old "${old:-null}" --argjson open "$open" \
+    '{ts: (if $open and .source == "clear" then $old.ts else null end // now), cleared: (.source == "clear"),
+      sessions: (($old.sessions // []) - [.session_id] + [.session_id] | .[-50:])}' > "$state"
   [ -s "$journal" ] || exit 0
   if is_lead "$2" "$3"; then
     echo "The latest finished tasks of your team (more: $self --journal $2):"
     tail -n 10 "$journal" | entries
   else
-    last=$(jq -c --arg n "$3" 'select(.agent == $n)' "$journal" | tail -n 1)
     [ -n "$last" ] || exit 0
-    echo "Your previous task, finished in an earlier session (details: $self --session ID [word]):"
+    if $open; then echo "Your work that is not finished, written down in an earlier session (details: $self --session ID [word]):"
+    else echo "Your previous task, finished in an earlier session (details: $self --session ID [word]):"; fi
     printf '%s\n' "$last" | entries
+  fi
+  ! $open || echo "Your own latest entry above is work that is not finished. Go on from it when the user or an agent writes to you."
+  exit 0
+  ;;
+--hook-compact)
+  teammate "$2" "$3" || exit 0
+  input=$(cat)
+  if printf '%s' "$input" | jq -e 'has("compact_summary")' >/dev/null; then # it is done: Claude Code gives the summary it has written
+    text=$(printf '%s' "$input" | jq -r '.compact_summary // "" | tostring
+      | ([match("<journal>([\\s\\S]*?)</journal>"; "g").captures[0].string | select(test("\\S"))] | last) as $ours
+      | ($ours // (if length > 3000 then .[:3000] + "…" else . end)) | sub("^\\s+"; "") | sub("\\s+$"; "")')
+    [ -z "$text" ] || record "$2" "$3" "$(printf '%s' "$input" | jq -r '.session_id // empty')" compacted "$text"
+  else # it is about to start: what is printed here is added to its instructions
+    echo "Begin the summary with a part for the team journal, between <journal> and </journal>: up to fifteen lines of plain text: $what_is_open."
   fi
   exit 0
   ;;
@@ -138,24 +184,31 @@ case $1 in
   state=$root/$2/$3.session.json
   [ -f "$state" ] && new=$(jq -c '.cleared = false' "$state") && printf '%s\n' "$new" > "$state"
   [ "$HERDR_ENV" = 1 ] && [ -n "$HERDR_PANE_ID" ] || exit 0
-  is_lead "$2" "$3" && exit 0
-  # a command the agent left running still needs this session
-  printf '%s' "$input" | jq -e 'any(.background_tasks[]?; .status == "running")' >/dev/null && exit 0
   # a message that came during the turn starts the next one right away: let it, that turn ends here too
   sleep "${HERDR_TEAM_CLEAR_DELAY:-2}"
   # finished = --done succeeded and nothing came after it: no other command, no new message
-  tail -n 400 "$(printf '%s' "$input" | jq -r '.transcript_path // empty')" 2>/dev/null |
+  finished=$(tail -n 400 "$(printf '%s' "$input" | jq -r '.transcript_path // empty')" 2>/dev/null |
     jq -Rc 'fromjson? | select(.isSidechain != true and .isMeta != true)' |
-    jq -es --arg cmd "--done $2 $3" '
+    jq -rs --arg cmd "--done $2 $3" '
       def uses: .message.content[]? | objects | select(.type == "tool_use");
       . as $l
       | ([range($l | length) | select(any($l[.] | uses; .input.command? // "" | contains($cmd)))] | last) as $i
-      | $i != null
+      | if $i != null
         and ([$l[$i] | uses] | last | .id) as $id
           | any($l[$i + 1:][] | .message.content[]? | objects; .type == "tool_result" and .tool_use_id == $id and .is_error != true)
             and all($l[$i + 1:][];
               ([uses] == []) and .attachment.type? != "queued_command"
-              and (.type != "user" or (.message.content | type == "array" and all(.[]; .type != "text"))))' >/dev/null || exit 0
+              and (.type != "user" or (.message.content | type == "array" and all(.[]; .type != "text"))))
+        then (if any($l[$i] | uses; .input.command? // "" | contains($cmd + " --open")) then "open" else "done" end) else empty end')
+  case $finished in
+  open) ;; # the user asked to clear it: the lead too, and whatever still runs in the background
+  done)
+    is_lead "$2" "$3" && exit 0
+    # a command the agent left running still needs this session
+    printf '%s' "$input" | jq -e 'any(.background_tasks[]?; .status == "running")' >/dev/null && exit 0
+    ;;
+  *) exit 0 ;;
+  esac
   case $("$herdr" agent get "$HERDR_PANE_ID" 2>/dev/null | jq -r '.result.agent.agent_status // empty') in
   idle | done) "$herdr" agent prompt "$HERDR_PANE_ID" /clear >/dev/null 2>&1 ;;
   esac
@@ -177,7 +230,7 @@ team_here() {
   done
 }
 
-case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD]" >&2; exit 2 ;; esac
+case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --clear TEAM NAME" >&2; exit 2 ;; esac
 if [ $# -gt 0 ]; then
   team=$1
   label=$(basename "$team" .txt)
@@ -237,7 +290,7 @@ EOF
   if [ "$1" = "$lead" ]; then after="Your own session is not cleared after it."
   else after="End your turn after it: the session is cleared, and what is not in the summary is gone from your memory."; fi
   cat <<EOF
-7. When a task is finished, its result is sent to whoever is waiting and you wait for nothing yourself, record it in the team journal with the last command of the turn: $self --done $label $1 "<summary>". ${after} Write up to ten lines: what was asked and by whom, what you did, decisions and their reasons, changed contracts, how it was checked, what is left; then the main files, one per line as "path: what changed there and why" (the user sees these lines next to the diff of the file). Don't record while you wait for an agent, for the user's decision or for a running command, and don't record a mere answer or a report you have read.
+7. When a task is finished, its result is sent to whoever is waiting and you wait for nothing yourself, record it in the team journal with the last command of the turn: $self --done $label $1 "<summary>". ${after} Write up to ten lines: what was asked and by whom, what you did, decisions and their reasons, changed contracts, how it was checked, what is left; then the main files, one per line as "path: what changed there and why" (the user sees these lines next to the diff of the file). Don't record while you wait for an agent, for the user's decision or for a running command, and don't record a mere answer or a report you have read. A message that starts with "[herdr-team]" is the user clearing your session from the team graph: do what it says at once.
 8. The journal knows who did what and in which session: $self --journal $label [word]. An agent's memory starts over after each task, so continue finished work from its journal entry. If the entry is not enough to understand the problem, or the first fix didn't work, don't guess: read what happened in the old session and find what got lost: $self --session <session id> [word] (the conversation in short, or only the parts with that word).
 EOF
   if [ "$1" = "$lead" ]; then
@@ -260,7 +313,7 @@ printf '%s\n' "$members" | while IFS=$tab read -r name path role; do
   # and for the lead also to the other teams' leads and the team list; the journal is open to all. With the graph installed, its status line
   # reports the teammate's branch and context use to the graph and the sidebar.
   status_line=
-  [ -f "$graph" ] && status_line="python3 '$graph' statusline"
+  [ -f "$graph" ] && status_line="python3 '$graph' statusline '$label' '$name'"
   leads_team=false
   [ "$name" = "$lead" ] && leads_team=true
   { printf '%s\n' "$members" | awk -F'\t' -v me="$name" '$1 != me { print $1 }'
@@ -271,6 +324,8 @@ printf '%s\n' "$members" | while IFS=$tab read -r name path role; do
            + if $lead then ["Bash(\($self) --teams)"] else [] end)},
         hooks: {
           SessionStart: [{matcher: "startup|clear", hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-start \($team | @sh) \($me | @sh)"}]}],
+          PreCompact: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-compact \($team | @sh) \($me | @sh)"}]}],
+          PostCompact: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-compact \($team | @sh) \($me | @sh)"}]}],
           Stop: [{hooks: [{type: "command", async: true, timeout: 60, command: "\($self | @sh) --hook-stop \($team | @sh) \($me | @sh)"}]}]}}
        + if $sl != "" then {statusLine: {type: "command", command: $sl}} else {} end' \
       > "$dir/$name.settings.json"
@@ -290,7 +345,7 @@ printf '%s\n' "$members" | while IFS=$tab read -r name path role; do
   fi
   [ -n "$pane" ] || { echo "$name: could not create a tab in $path"; continue; }
   "$herdr" pane rename "$pane" "$(basename "$path")" </dev/null >/dev/null
-  # the lead goes on with its latest conversation: it is never cleared; the others start clean, from the journal
+  # the lead goes on with its latest conversation, which is cleared only by the user; the others start clean, from the journal
   resume=
   if $leads_team; then
     last=$(jq -r '.sessions[-1]? // empty' "$dir/$name.session.json" 2>/dev/null)
