@@ -8,7 +8,8 @@ const path = require("node:path");
 const script = path.join(__dirname, "diff-window.py");
 
 // Runs the window in a terminal of 100x30 in a git repository, against a fake hunk that prints its arguments and the size
-// of its terminal, then waits. Types `input` once the ✕ is there. Returns the screen output and what hunk was given.
+// of its terminal, then waits. Types `input` once the ✕ is there; of several inputs, the next one when it is drawn again.
+// Returns the screen output and what hunk was given.
 function setup() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "diff-window-"));
   const [repo, bin] = ["repo", "bin"].map((d) => path.join(dir, d));
@@ -30,7 +31,7 @@ if pid == 0:
     fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
     os.chdir(sys.argv[2])
     os.execvp("python3", ["python3", sys.argv[1]])
-out, sent, end = b"", False, time.time() + 10
+out, keys, seen, end = b"", sys.argv[3:], 0, time.time() + 10
 while time.time() < end:
     if select.select([fd], [], [], 0.1)[0]:
         try:
@@ -40,14 +41,14 @@ while time.time() < end:
         if not chunk:
             break
         out += chunk
-    elif not sent and ("✕".encode() in out or b"Any key" in out):
-        sent = True
-        os.write(fd, sys.argv[3].encode())
+    elif keys and ("✕".encode() in out[seen:] or b"Any key" in out[seen:]):
+        seen = len(out)
+        os.write(fd, keys.pop(0).encode())
 print("closed" if time.time() < end else "still open")
 print(out.decode("utf-8", "replace"))
 `;
     const PATH = [bin, ...process.env.PATH.split(":").filter((p) => !fs.existsSync(path.join(p, "hunk")))].join(":");
-    return execFileSync("python3", ["-c", driver, script, cwd, input], {
+    return execFileSync("python3", ["-c", driver, script, cwd, ...[input].flat()], {
       env: { ...process.env, XDG_CONFIG_HOME: dir, HERDR_CONFIG_PATH: "", HERDR_TEAM_DIFF: "", PATH, ...env },
       encoding: "utf8",
     });
@@ -66,7 +67,7 @@ test("Hunk with the changes and Herdr's theme; Esc and a click on the ✕ close 
   const seen = run("\x1b", { config: '[theme]\nname = "tokyo-night"\n' });
   assert.match(seen, /^closed/);
   assert.match(seen, /args: diff HEAD --no-watch --sidebar --theme tokyo-night --transparent-bg\r/);
-  assert.match(seen, /size: 30 96\r/); // the ✕ has the other 4 columns
+  assert.match(seen, /size: 29 96\r/); // the ✕ has the other 4 columns, the switch the last row
   assert.match(seen, /daemon off: 1\r/);
   assert.match(run("\x1b[<0;99;1M"), /^closed[^]*--theme catppuccin-mocha/);
 
@@ -76,6 +77,36 @@ test("Hunk with the changes and Herdr's theme; Esc and a click on the ✕ close 
   assert.match(run("\x1b"), /args: diff main\.\.\.HEAD /);
   git("switch", "-q", "main");
   assert.match(run("\x1b"), /args: diff HEAD /);
+});
+
+test("switches between the uncommitted changes and the commits of the branch", () => {
+  const { repo, git, hunk, run } = setup();
+  hunk();
+  // what hunk compared, one after another, and the bottom row of each
+  const shown = (...input) => {
+    const seen = run([...input, "\x1b"]);
+    assert.match(seen, /^closed/);
+    const rows = seen.split("args: diff ").slice(1).map((s) => s.slice(s.lastIndexOf("\x1b[30;1H")).replace(/\x1b(\[[\d;?<]*[A-Za-z]|8)/g, "").trim());
+    return [...seen.matchAll(/args: diff (\S+)/g)].map((m, i) => [m[1], rows[i].split(/\s{2,}/)]);
+  };
+  const write = (name) => fs.writeFileSync(path.join(repo, name), "1\n");
+  git("commit", "-qm", "one", "--allow-empty");
+  assert.deepStrictEqual(shown(), [["HEAD", ["● uncommitted: 0 files"]]]);
+  git("switch", "-qc", "feature");
+  for (const name of ["a", "b"]) {
+    write(name);
+    git("add", ".");
+    git("commit", "-qm", name);
+  }
+  assert.deepStrictEqual(shown(), [["main...HEAD", ["● 2 commits since main"]]]);
+
+  write("c");
+  const hint = "Ctrl+T or a click switches";
+  const uncommitted = ["HEAD", ["● uncommitted: 1 file", "○ 2 commits since main", hint]];
+  const branch = ["main...HEAD", ["○ uncommitted: 1 file", "● 2 commits since main", hint]];
+  assert.deepStrictEqual(shown("\x14", "\x1b[1077;5u"), [uncommitted, branch, uncommitted]); // the second one is Ctrl+Е
+  assert.deepStrictEqual(shown("\x1b[<0;30;30M", "\x1b[<0;5;30M"), [uncommitted, branch, uncommitted]);
+  assert.deepStrictEqual(shown("\x1b[<0;5;30Mj"), [uncommitted]); // a click on what is shown already
 });
 
 test("what the agent wrote in the journal stands next to its changes", () => {

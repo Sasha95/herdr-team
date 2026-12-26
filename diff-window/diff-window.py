@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The changes of one agent in a Herdr popup: Hunk, plus what it lacks as a window: a ✕ in the corner and Esc to close.
+"""The changes of one agent in a Herdr popup: Hunk, plus what it lacks as a window: a ✕ in the corner and Esc to close,
+and a bottom row that switches between the uncommitted changes and the commits of the branch.
 
 Herdr runs it in the agent's folder (herdr-plugin.toml), the team graph asks for it on a click on the agent.
 Hunk gets the theme that is set in Herdr, Herdr's own background, and notes for the changes: what the agent wrote about
@@ -20,12 +21,14 @@ import tempfile
 import termios
 import tty
 from datetime import datetime
+from functools import lru_cache
 
 STRIP = 4  # columns on the right that the viewer does not get: the ✕ stands there
 ESC = re.compile(rb"\x1b|\x1b\[27(;1(:1)?)?u")  # plain, and in the kitty keyboard protocol
+SWITCH = re.compile(rb"\x14|\x1b\[(116|1077)(:\d*)*;5(:1)?u|\x1b\[27;5;116~")  # Ctrl+T, in a Russian layout too: 1077 is "е"
 MOUSE = re.compile(rb"\x1b\[<(\d+);(\d+);(\d+)[Mm]")
-CROSS = "\x1b7\x1b[1;{}H\x1b[0;1;38;2;243;139;168m✕\x1b[0m\x1b8"
-RESET = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l"
+CROSS = "\x1b[1;{}H\x1b[0;1;38;2;243;139;168m✕\x1b[0m"
+RESET = "\x1b[r\x1b[<u\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l"
 # Herdr theme -> the same one in Hunk: dark, light
 THEMES = [("catppuccin", "catppuccin-mocha", "catppuccin-latte", "catppuccin-latte"),
           ("tokyo-night", "tokyo-night", "tokyo-night-day", "github-light-default"),  # Hunk has no light Tokyo Night
@@ -51,6 +54,7 @@ def light_terminal():
     return bool(rgb) and sum(int(c, 16) * k for c, k in zip(rgb.groups(), (0.299, 0.587, 0.114))) > 128
 
 
+@lru_cache
 def theme():
     """Hunk's name of the theme that is set in Herdr."""
     home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
@@ -77,15 +81,21 @@ def git(*args):
     return done.stdout.strip() if done.returncode == 0 else ""
 
 
-def compared():
-    """The last commit while there are uncommitted changes; else the main branch: everything this branch has added to it."""
+def views():
+    """What can be shown: [(what to compare with, its name)]: the uncommitted changes, if there are any, and the commits
+    of the branch: what it has added to the main one."""
     head = git("rev-parse", "--verify", "-q", "HEAD")
-    if head and not git("status", "--porcelain"):
-        for main in (git("rev-parse", "--abbrev-ref", "origin/HEAD"), "origin/main", "origin/master", "main", "master"):
-            fork = main and git("merge-base", "HEAD", main)
-            if fork:
-                return "HEAD" if fork == head else f"{main}...HEAD"
-    return "HEAD" if head else ""
+    if not head:
+        return [("", "no commits yet")]
+    files, branch = len(git("status", "--porcelain", "-uall").splitlines()), []
+    for main in (git("rev-parse", "--abbrev-ref", "origin/HEAD"), "origin/main", "origin/master", "main", "master"):
+        fork = main and git("merge-base", "HEAD", main)
+        if fork:
+            if fork != head:
+                n = git("rev-list", "--count", f"{fork}..HEAD")
+                branch = [(f"{main}...HEAD", f"{n} commit{'s' * (n != '1')} since {main}")]
+            break
+    return ([("HEAD", f"uncommitted: {files} file{'s' * (files != 1)}")] if files or not branch else []) + branch
 
 
 def first_lines(base, committed):
@@ -150,9 +160,8 @@ def notes(against):
     return {"version": 1, "files": [{"path": p, "annotations": n} for p, n in by_file.items()]}
 
 
-def viewer(tmp):
+def viewer(tmp, against):
     """Command line of the diff viewer, None if there is none."""
-    against = compared()
     if os.environ.get("HERDR_TEAM_DIFF"):
         return ["sh", "-c", os.environ["HERDR_TEAM_DIFF"], "sh", against]
     hunk = shutil.which("hunk")
@@ -174,12 +183,28 @@ def write(fd, data):
 
 
 def resize(fd, size):
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", size.lines, max(20, size.columns - STRIP), 0, 0))
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(1, size.lines - 1), max(20, size.columns - STRIP), 0, 0))
 
 
-def closes(data, columns):
-    """Esc, or a click on the ✕."""
-    return ESC.fullmatch(data) or any(b == b"0" and y == b"1" and int(x) > columns - STRIP for b, x, y in MOUSE.findall(data))
+def bar(options, shown, columns):
+    """The bottom row: what is shown and what else there is. Returns it and the columns of what is not shown."""
+    row, at, other = "\x1b[0m\x1b[2K", 1, range(0)
+    for what, name in options + [(None, "Ctrl+T or a click switches")] * (len(options) > 1):
+        text = f" {name}" if what is None else f" {'●' if what == shown else '○'} {name} "
+        text = text[:max(0, columns - at)]
+        if what not in (None, shown):
+            other = range(at, at + len(text))
+        row += f"\x1b[{1 if what == shown else 2}m{text}\x1b[0m"
+        at += len(text)
+    return row, other
+
+
+def meant(data, size, other):
+    """What a key or a click is for: "close" (Esc, the ✕), "switch" (Ctrl+T, the bottom row), None: for the viewer."""
+    clicks = [(int(x), int(y)) for b, x, y in MOUSE.findall(data) if b == b"0"]
+    if ESC.fullmatch(data) or any(y == 1 and x > size.columns - STRIP for x, y in clicks):
+        return "close"
+    return "switch" if SWITCH.fullmatch(data) or any(y == size.lines and x in other for x, y in clicks) else None
 
 
 def say(text):
@@ -188,9 +213,9 @@ def say(text):
     os.read(0, 1024)
 
 
-def show(argv):
-    """Run the viewer in a terminal of its own, a bit narrower than the window, until it quits or the window is closed.
-    Returns its exit status, None if the window was closed."""
+def show(argv, options, shown):
+    """Run the viewer in a terminal of its own, a bit smaller than the window, until it quits or the window has something
+    else to do. Returns its exit status, or "close", or "switch": show the other changes."""
     size = os.get_terminal_size()
     pid, fd = pty.fork()
     if pid == 0:
@@ -201,10 +226,13 @@ def show(argv):
             print(e)
         os._exit(127)
     signal.signal(signal.SIGWINCH, lambda *_: resize(fd, os.get_terminal_size()))
-    write(1, b"\x1b[?1000h\x1b[?1006h")
+    # the viewer scrolls only its own rows
+    write(1, f"\x1b[2J\x1b[1;{size.lines - 1}r\x1b[?1000h\x1b[?1006h".encode())
     mouse = drawn = False
     try:
         while True:
+            size = os.get_terminal_size()
+            row, other = bar(options, shown, size.columns)
             ready = select.select([0, fd], [], [], None if drawn else 0.05)[0]
             if fd in ready:
                 try:
@@ -218,17 +246,19 @@ def show(argv):
                 write(1, out)
             elif not ready:  # a pause in the output: not in the middle of an escape sequence
                 drawn = True
-                write(1, CROSS.format(os.get_terminal_size().columns - 1).encode())
+                write(1, f"\x1b7\x1b[1;{size.lines - 1}r{CROSS.format(size.columns - 1)}\x1b[{size.lines};1H{row}\x1b8".encode())
             if 0 in ready:
                 data = os.read(0, 4096)
                 if data == b"\x1b" and select.select([0], [], [], 0.05)[0]:  # the start of a longer key sequence
                     data += os.read(0, 4096)
-                if not data or closes(data, os.get_terminal_size().columns):
+                todo = meant(data, size, other) if data else "close"
+                if todo:
                     os.killpg(pid, signal.SIGTERM)
-                    return None
+                    return todo
                 write(fd, data if mouse else MOUSE.sub(b"", data))
     finally:
         signal.signal(signal.SIGWINCH, signal.SIG_DFL)
+        os.close(fd)
         write(1, RESET.encode())
 
 
@@ -240,12 +270,16 @@ def main():
     try:
         if not git("rev-parse", "--show-toplevel"):
             return say(f"No git repository in {os.getcwd()}")
-        with tempfile.TemporaryDirectory() as tmp:
-            argv = viewer(tmp)
-            if not argv:
-                return say("Hunk shows the changes here, and it is not installed:\n\n  brew install hunk\n  npm install -g hunkdiff")
-            status = show(argv)
-        if status:
+        shown, status = None, "switch"
+        while status == "switch":
+            options = views()  # again each time: the agent may have committed
+            shown = next((what for what, _ in options if what != shown), shown)
+            with tempfile.TemporaryDirectory() as tmp:
+                argv = viewer(tmp, shown)
+                if not argv:
+                    return say("Hunk shows the changes here, and it is not installed:\n\n  brew install hunk\n  npm install -g hunkdiff")
+                status = show(argv, options, shown)
+        if status != "close" and status:
             say(f"{os.path.basename(argv[0])} has quit with status {status}. If it is an old version of Hunk: hunk update")
     finally:
         termios.tcsetattr(0, termios.TCSADRAIN, old)
