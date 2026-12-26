@@ -213,7 +213,7 @@ python3 ~/.claude/hooks/agent-graph.py open --team search
  │ 4 files +23 −3 committed│  │ 3 files +48 −12         │  │ no changes              │
  │ ▱▱▱▱▱▱▱▱▱▱ 4%     Σ3.4M │  │ ▰▰▰▰▰▰▱▱▱▱ 63%    Σ8.1M │  │ ▰▰▱▱▱▱▱▱▱▱ 22%    Σ640k │
  ╰─────────────────────────╯  ╰─────────────────────────╯  ╰─────────────────────────╯
- ── messages, ✓ finished tasks ───── git diff: click an agent or press its number
+ ── messages, ✓ finished tasks ────────────────── git diff: d, a number or a click
  16:57:55     api  ✓ done    Added POST /exports Asked by: web, for the CSV export…
  17:25:35     web ━▶ worker  The CSV comes out empty, see the journal entry
  17:34:35  worker ━▶ mobile  Which columns does the app expect?
@@ -236,7 +236,7 @@ In this example, `api` has finished its task and its session is cleared, `web` w
 | `not running` | dashed | no such agent in herdr |
 
 - An arrow goes from the agent that waits to the one it waits for, with the time on it. It turns from blue to red over 15 minutes, or at once if the agent is stuck. Two agents that wait for each other have an arrow at both ends.
-- To open an agent's [git diff](#git-diff-of-an-agent), click it, press its number, or pick it with `←→` or `Tab` and press `d`. The keys work while the graph's pane is focused.
+- To open an agent's [git diff](#git-diff-of-an-agent), press `d`: the lead is picked from the start, `←→` or `Tab` pick another agent (thick frame). Or press the agent's number, or click it. The keys work while the graph's pane is focused.
 - A click on a line of the feed opens that line: a message, or the whole summary of a finished task. To select text in this pane, hold Shift (Option in some macOS terminals).
 - Under the agent's task are its branch (`⎇ main`) and a bar showing how full its context is (`▰▰▰▱▱ 52%`: green, yellow, orange, red near 90%). The percentage comes from the status line that `herdr-team` sets up for each agent of the team. Until that status line is working (the agent was started before it), the graph takes the branch from git and the context size from the transcript, divided by the model's window as already reported by any status line (`~/.local/state/herdr-agent-graph/windows.json`): `≈28%`. If the window is not known yet, it shows tokens (`context ≈101k`). `Σ5.2M` is how many tokens the agent has used today in all its sessions of this team, subagents included. Cached input counts in full, though it uses up your limits much more slowly, so compare agents with each other rather than with the limit. The agent's status line shows the same: `⎇ main · ◑ 52% · Opus`.
 - Between them is how much the agent has changed: `4 files +23 −3`, new files included. While there are uncommitted changes, only they are counted; when everything is committed, it is what the branch has added to the main one, marked `committed`. `⚠ 4 files +23 −3 also web` means that `web` has changed some of the same files in another worktree of the same repository: expect a conflict. For agents that work in one folder this can't be told, git doesn't know whose change it is.

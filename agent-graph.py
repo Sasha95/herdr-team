@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Live, animated graph of one Herdr agent team: who sends what to whom, inside the team and to other teams.
 
-  agent-graph.py [--team NAME]       view (git diff of an agent: click it, or press its number, or pick it with ←→ or Tab
-                                     and press d · read a line whole: click it, or ↑↓ and Enter · Esc back · q quit)
+  agent-graph.py [--team NAME]       view (git diff: d for the picked agent, at first the lead, ←→ or Tab pick another; or
+                                     click an agent, or press its number · read a line whole: click it, or ↑↓ and
+                                     Enter · Esc back · q quit)
   agent-graph.py open [--team NAME]  split the calling pane to the right and start the view there
   agent-graph.py log SENDER          hook side: Claude Code PreToolUse JSON on stdin -> team message log
   agent-graph.py statusline          Claude Code statusLine of a teammate: branch and context use -> state file,
@@ -571,7 +572,7 @@ class View:
         self.packets, self.sel, self.top, self.modal, self.mscroll = [], None, 0, False, 0
         self.boxes, self.rows = {}, []  # what is where on the screen, for clicks: node -> box, (first line, last line, item)
         self.projects, self.opening, self.notice = projects(team), None, ("", 0)  # the notice: text, shown until
-        self.picked = None  # the agent picked with the keys; either an agent or a line of the feed (sel) is picked
+        self.picked = self.names[0]  # the agent whose diff the key d opens: there is always one
 
     # input
     def key(self, k):
@@ -592,16 +593,11 @@ class View:
             return False
         if k in "123456789" and int(k) <= len(self.names):
             self.show_changes(self.names[int(k) - 1])
-        elif k in ("RIGHT", "\t", "LEFT", "BACKTAB") or k == "d" and not self.picked:
-            step = -1 if k in ("LEFT", "BACKTAB") else 1
-            at = self.names.index(self.picked) + step if self.picked else min(step, 0)
+        elif k in ("RIGHT", "\t", "LEFT", "BACKTAB"):
+            at = self.names.index(self.picked) + (-1 if k in ("LEFT", "BACKTAB") else 1)
             self.picked, self.sel = self.names[at % len(self.names)], None
-        elif self.picked and k in ("d", "\r", "\n"):
+        elif k == "d" or k in ("\r", "\n") and self.sel is None:
             self.show_changes(self.picked)
-        elif self.picked and k in ("UP", "DOWN", "\x1b"):
-            self.picked = None
-            if k != "\x1b":
-                self.key(k)
         elif k == "UP" and ev:
             self.sel = len(ev) - 1 if self.sel is None else max(0, self.sel - 1)
         elif k == "DOWN" and self.sel is not None:
@@ -634,6 +630,7 @@ class View:
         """Off the frame loop: a herdr call takes a few hundred ms."""
         if self.opening and self.opening.is_alive():
             return
+        self.picked, self.sel = name, None
         a = self.agents.by_name.get(name) or {}
         # where the agent works now, which may be a worktree, else its project
         folders = [(self.agents.status.get(name) or {}).get("cwd"), a.get("foreground_cwd"), a.get("cwd"), self.projects.get(name)]
@@ -960,7 +957,7 @@ class View:
         self.draw_ctx(cv, x + 2, y + 5, inner, first)
 
     def draw_feed(self, cv, w, fy, h, now):
-        title, hint = " messages, ✓ finished tasks ", " git diff: click an agent or press its number "
+        title, hint = " messages, ✓ finished tasks ", " git diff: d, a number or a click "
         if w < len(title) + len(hint) + 8:
             hint = " click or ↑↓ "
         cv.put(0, fy, "──" + title + "─" * max(0, w - len(title) - len(hint) - 2) + hint, FAINT)
@@ -1229,9 +1226,18 @@ def selftest():
                 assert len(calls) == opened, (pressed, len(calls))
             assert [c[c.index("--cwd") + 1] for c in calls[2:]] == [repo] * 3 and v.picked == "t-b" and v.sel is None
             assert "┏━ 3 ━" in frame(time.time()) and "╭─ 2 ─" in frame(time.time())
-            v.key("UP")
-            assert v.picked is None and v.sel == len(v.items) - 1
+            v.key("UP")  # a line of the feed: Enter reads it, the agent stays picked for d
+            v.key("\r")
+            assert v.modal and v.picked == "t-b" and v.sel == len(v.items) - 1 and len(calls) == 5
             v.key("\x1b")
+            v.key("\x1b")
+            assert v.sel is None and v.picked == "t-b"
+            fresh = View("t", poll_agents=False)  # the first agent is picked from the start
+            fresh.projects = {"t-lead": repo}
+            assert "┏━ 1 ━" in re.sub(r"\x1b\[[^a-zA-Z]*[a-zA-Z]", "", fresh.render(120, 40, time.time()))
+            fresh.key("d")
+            fresh.opening.join()
+            assert len(calls) == 6 and "HERDR_TEAM_AGENT=t-lead" in calls[-1]
             said.update(out='{"error":{"code":"plugin_not_found"}}', code=1)
             assert "run ./install.sh" in click("t-a") and "run ./install.sh" in frame(time.time())
         finally:
