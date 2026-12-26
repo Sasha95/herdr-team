@@ -878,13 +878,9 @@ class View:
         cv.put(x + 2, y + 2, cut(title, inner), tcol)
         sub = clean(((a or {}).get("tokens") or {}).get("subagents") or "")
         self.draw_branch(cv, x + 2, y + 3, inner, name if a else None, sub)
-        sent = sum(1 for e in self.feed.events if e["from"] == name)
-        got = sum(1 for e in self.feed.events if e["to"] == name)
-        extra, spent = f"⇡{sent} ⇣{got}", self.agents.spent.get(name) if a else None
-        if spent:  # tokens used today; the message counters give way in a narrow box
-            extra = f"Σ{short(spent)}  {extra}" if inner >= len(extra) + 22 else f"Σ{short(spent)}"
+        spent = self.agents.spent.get(name) if a else None  # tokens used today
         self.draw_changes(cv, x + 2, y + 4, inner, name)
-        self.draw_ctx(cv, x + 2, y + 5, inner, name if a else None, extra)
+        self.draw_ctx(cv, x + 2, y + 5, inner, name if a else None, f"Σ{short(spent)}" if spent else "")
 
     def draw_changes(self, cv, x, y, width, name):
         """How much the agent has changed; orange when another agent has changed the same files."""
@@ -960,10 +956,8 @@ class View:
         cv.put(x + 2, y + 2, cut(clean(live[0].get("terminal_title_stripped") or "") if live else "", inner), SUB)
         first = next((n for n in names if n in self.agents.by_name), None)
         self.draw_branch(cv, x + 2, y + 3, inner, first)
-        sent = sum(1 for e in self.feed.events if self.node.get(e["from"]) == key)
-        got = sum(1 for e in self.feed.events if self.node.get(e["to"]) == key)
         self.draw_changes(cv, x + 2, y + 4, inner, first)
-        self.draw_ctx(cv, x + 2, y + 5, inner, first, f"⇡{sent} ⇣{got}")
+        self.draw_ctx(cv, x + 2, y + 5, inner, first)
 
     def draw_feed(self, cv, w, fy, h, now):
         title, hint = " messages, ✓ finished tasks ", " git diff: click an agent or press its number "
