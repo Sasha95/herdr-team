@@ -6,7 +6,7 @@ You can have several teams. The first member in a team file is its lead: only th
 
 When a member finishes a task, it writes a summary to the team journal and its session is cleared, so old context does not eat your limits. You report a bug to the lead: it finds the task in the journal and hands the fix to the agent who did it.
 
-The team graph, to the right of the lead, shows who waits for whom, inside the team and with other teams. In the herdr sidebar, under each agent, you can see whom it messaged, who messaged it and which subagents it is running right now. Roughly like this:
+The team graph, to the right of the lead, shows who waits for whom, inside the team and with other teams, and how much each agent has changed. A click on an agent opens its git diff in a window over the graph, with the agent's own explanations next to the code. In the herdr sidebar, under each agent, you can see whom it messaged, who messaged it and which subagents it is running right now. Roughly like this:
 
 ```
 ● app · web · web
@@ -20,6 +20,7 @@ The team graph, to the right of the lead, shows who waits for whom, inside the t
 - Claude Code
 - jq
 - Python 3, for the team graph
+- [Hunk](https://github.com/modem-dev/hunk), for the window with an agent's git diff: `brew install hunk`
 - Node.js, only for the tests
 
 ## Installation
@@ -31,7 +32,8 @@ The team graph, to the right of the lead, shows who waits for whom, inside the t
 The script:
 - copies the `agent-graph.sh` hook and the `agent-graph.py` team graph to `~/.claude/hooks/`;
 - registers the hook in `~/.claude/settings.json` for the `PreToolUse` (Bash), `SubagentStart` and `SubagentStop` events, keeping a backup of the file;
-- adds rows to the herdr sidebar (`~/.config/herdr/config.toml`) and reloads the config.
+- adds rows to the herdr sidebar (`~/.config/herdr/config.toml`) and reloads the config;
+- links the `diff-window` folder to herdr as a plugin: the window with an agent's git diff. Herdr runs it from this folder, so after moving the repository run the script again.
 
 Running it again duplicates nothing. Agents started before the installation show their links after a restart.
 
@@ -68,6 +70,25 @@ Run:
 
 The team gets one workspace named after the team file (`app`), and each member gets a tab in it with a Claude Code agent. The tab is named after the agent and the pane after the project folder, so the sidebar shows who works where: `app · web · web`. The workspace is looked up by name, so running the script again adds missing members to the same workspace. Members that are already running are left alone. From then on, write to any agent: it decides on its own whose task it is.
 
+To start a team from its folder, run `herdr-team` there without a file:
+
+```bash
+cd ~/cards && herdr-team
+```
+
+It starts the lead with the graph and all the members, and shows the lead. The team is looked up in this order:
+1. a team file named after the folder: `~/cards/cards.txt`;
+2. a team started before whose lead has its project in this folder;
+3. a team started before with all its projects inside this folder.
+
+If herdr is not running, it is started. If there is no team here, the exit status is 3, so you can make one command for any folder. For example, for zsh, where `claude-here` is what you use for a single project:
+
+```zsh
+hdev() { herdr-team; [ $? = 3 ] && claude-here }
+```
+
+The lead goes on with its latest conversation, the members start clean and know their work from the journal.
+
 ### How agents coordinate
 
 Each agent gets the team roster and the rules in its system prompt (full text in [herdr-team](herdr-team)):
@@ -95,7 +116,7 @@ Each agent changes only its own project.
 
 A long session is expensive: Claude Code sends the whole conversation with every request. So a member starts each task with a clean context:
 
-1. The task is done, its result is sent, nothing is left to wait for. The agent records up to ten lines: what was asked, what it did and why, files, contracts, how it was checked, what is left. The entry also keeps the branch and the session ID.
+1. The task is done, its result is sent, nothing is left to wait for. The agent records up to ten lines: what was asked, what it did and why, files, contracts, how it was checked, what is left, and a line for each of the main files. The entry also keeps the branch and the session ID.
 2. When the turn ends, a `Stop` hook sends `/clear` to the agent. The next session starts with the summary of its previous task.
 3. You find a bug and write to the lead. The lead looks it up in the journal and forwards your words, the summary and the session ID to the agent.
 4. The agent starts from the summary. If it doesn't understand the problem or its fix didn't work, it reads the old session by its ID: the whole conversation in short, or only the parts with a given word. The old context is not loaded back.
@@ -175,22 +196,24 @@ python3 ~/.claude/hooks/agent-graph.py open --team search
 
 ```
  ◆ herdr · app                                                            17:38:06
-                          ╭──────────────────────────────╮
+                          ╭─ 1 ──────────────────────────╮
                           │ web                waiting ◷ │
                           │ waits for worker · 12m       │
                           │ ⎇ main                       │
+                          │ 2 files +31 −4               │
                           │ ▰▰▰▰▱▱▱▱▱▱ 41%  Σ5.2M  ⇡2 ⇣1 │
                           ╰──────────────────────────────╯
                          .                ┊                .
                      .                   12m                   .
                  .                        ▼                        .
- ╭─────────────────────────╮  ╭─────────────────────────╮  ╭─────────────────────────╮
+ ╭─ 2 ─────────────────────╮  ╭─ 3 ─────────────────────╮  ╭─ 4 ─────────────────────╮
  │ api           cleared ✓ │  │ worker        waiting ◷ │  │ mobile        working ⠼ │
  │ Added POST /exports     │  │ waits for mobile · 3m   │┈▶│ Reading the export scr… │
  │ ⎇ feature/exports       │  │ ⎇ fix/empty-csv         │  │ ⎇ main                  │
+ │ 4 files +23 −3 committed│  │ 3 files +48 −12         │  │ no changes              │
  │ ▱▱▱▱▱▱▱▱▱▱ 4%     Σ3.4M │  │ ▰▰▰▰▰▰▱▱▱▱ 63%    Σ8.1M │  │ ▰▰▱▱▱▱▱▱▱▱ 22%    Σ640k │
  ╰─────────────────────────╯  ╰─────────────────────────╯  ╰─────────────────────────╯
- ── messages, ✓ finished tasks ─────────────────────────── click or ↑↓ · Enter · q
+ ── messages, ✓ finished tasks ───── git diff: click an agent or press its number
  16:57:55     api  ✓ done    Added POST /exports Asked by: web, for the CSV export…
  17:25:35     web ━▶ worker  The CSV comes out empty, see the journal entry
  17:34:35  worker ━▶ mobile  Which columns does the app expect?
@@ -213,12 +236,37 @@ In this example, `api` has finished its task and its session is cleared, `web` w
 | `not running` | dashed | no such agent in herdr |
 
 - An arrow goes from the agent that waits to the one it waits for, with the time on it. It turns from blue to red over 15 minutes, or at once if the agent is stuck. Two agents that wait for each other have an arrow at both ends.
-- A click on an agent opens the summary of its latest finished task, or its latest message if there is none. A click on a line of the feed opens that line. To select text in this pane, hold Shift (Option in some macOS terminals).
-- Under the agent's task are its branch (`⎇ main`) and a bar showing how full its context is (`▰▰▰▱▱ 52%`: green, yellow, orange, red near 90%). The percentage comes from the status line that `herdr-team` sets up for each agent of the team. Until that status line is working (the agent was started before it), the graph takes the branch from git and the context size from the transcript, divided by the model's window as already reported by any status line (`~/.local/state/herdr-agent-graph/windows.json`): `≈28%`. If the window is not known yet, it shows tokens (`context ≈101k`). `Σ5.2M` is how many tokens the agent has used today in all its sessions of this team, subagents included. Cached input counts in full, though it uses up your limits much more slowly, so compare agents with each other rather than with the limit. The agent's status line shows the same: `⎇ main · ◑ 52% · Opus`.
+- To open an agent's [git diff](#git-diff-of-an-agent), click it, press its number, or pick it with `←→` or `Tab` and press `d`. The keys work while the graph's pane is focused.
+- A click on a line of the feed opens that line: a message, or the whole summary of a finished task. To select text in this pane, hold Shift (Option in some macOS terminals).
+- Under the agent's task are its branch (`⎇ main`) and a bar showing how full its context is (`▰▰▰▱▱ 52%`: green, yellow, orange, red near 90%). The percentage comes from the status line that `herdr-team` sets up for each agent of the team. Until that status line is working (the agent was started before it), the graph takes the branch from git and the context size from the transcript, divided by the model's window as already reported by any status line (`~/.local/state/herdr-agent-graph/windows.json`): `≈28%`. If the window is not known yet, it shows tokens (`context ≈101k`). `Σ5.2M` is how many tokens the agent has used today in all its sessions of this team, subagents included. Cached input counts in full, though it uses up your limits much more slowly, so compare agents with each other rather than with the limit. `⇡2 ⇣1` is how many messages the agent has sent to other agents and received from them. The agent's status line shows the same: `⎇ main · ◑ 52% · Opus`.
+- Between them is how much the agent has changed: `4 files +23 −3`, new files included. While there are uncommitted changes, only they are counted; when everything is committed, it is what the branch has added to the main one, marked `committed`. `⚠ 4 files +23 −3 also web` means that `web` has changed some of the same files in another worktree of the same repository: expect a conflict. For agents that work in one folder this can't be told, git doesn't know whose change it is.
 - Each message travels as a dot from sender to recipient, with the first words of its text.
 - At the bottom is the feed of messages and finished tasks: `↑↓` or the wheel to select, `Enter` to read in full, `Esc` to go back, `q` to quit.
 
 The same hook writes the messages to the log, only for messages between agents of herdr-team teams. A message to another team goes into the logs of both teams. The hook logs the send attempt, so the graph counts the same text repeated within 90 seconds as one message.
+
+### Git diff of an agent
+
+The window opens over the graph and shows the diff in Hunk: the files on the left, the changes on the right. `Esc`, `q` or a click on the ✕ closes it, the other keys are Hunk's own (`s` hides the files, `?` shows them all).
+
+- It shows the folder the agent works in: everything that is not committed, or, when everything is committed, what the branch has added to the main one.
+- What the agent wrote in the journal about these changes stands next to the code: the lines about files at those files, the rest at the first change.
+- Hunk gets the theme set in herdr (`[theme]` in `config.toml`), light or dark with `auto_switch`, and herdr's background. Your own colors from `[theme.custom]` are not passed on.
+- The diff is a snapshot: open the window again to see newer changes. Hunk runs without `--watch` and without its background process, so nothing stays in memory after the window is closed.
+
+For any other pane, without a team, bind the same window to a key in `~/.config/herdr/config.toml`:
+
+```toml
+[[keys.command]]
+key = "prefix+d"
+type = "popup"
+command = "python3 ~/herdr-team/diff-window/diff-window.py"
+description = "git diff of this folder"
+width = "88%"
+height = "84%"
+```
+
+To use another viewer, set `HERDR_TEAM_DIFF` to a shell command before starting the graph; `$1` is what to compare with. For example, `HERDR_TEAM_DIFF='git diff "$1" | delta --paging always'`.
 
 ## Sidebar
 

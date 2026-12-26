@@ -4,6 +4,7 @@
 # The first teammate is the team lead: the only one who talks to other teams, through their leads.
 # A finished task goes to the team journal and the teammate's session is cleared; the lead's is not.
 # usage: herdr-team TEAM_FILE                    start the team
+#        herdr-team                              start the team of this folder and go to its lead (exit status 3: no team here)
 #        herdr-team --teams                      list the teams started on this machine, lead first
 #        herdr-team --journal TEAM [WORD]        finished tasks: the latest 20, or all that mention WORD
 #        herdr-team --session ID [WORD]          a session from a journal in short, or the parts that mention WORD
@@ -54,8 +55,10 @@ case $1 in
   [ -n "$(printf '%s' "$text" | tr -d '[:space:]')" ] || { echo "herdr-team: the summary is empty" >&2; exit 1; }
   branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
   [ -z "$branch" ] || branch="$branch@$(git rev-parse --short HEAD 2>/dev/null)"
-  jq -cn --arg agent "$3" --arg session "$CLAUDE_CODE_SESSION_ID" --arg branch "$branch" --arg text "$text" \
-    '{ts: (now * 1000 | floor / 1000), agent: $agent, session: $session, branch: $branch, text: $text}' \
+  dirty=false
+  [ -z "$(git status --porcelain 2>/dev/null | head -n 1)" ] || dirty=true
+  jq -cn --argjson dirty "$dirty" --arg agent "$3" --arg session "$CLAUDE_CODE_SESSION_ID" --arg branch "$branch" --arg text "$text" \
+    '{ts: (now * 1000 | floor / 1000), agent: $agent, session: $session, branch: $branch, dirty: $dirty, text: $text}' \
     >> "$root/$2/journal.jsonl" || exit 1
   if is_lead "$2" "$3"; then echo "Saved to the team journal."
   else echo "Saved to the team journal. End your turn now: the session is cleared right after it."; fi
@@ -160,9 +163,43 @@ case $1 in
   ;;
 esac
 
-team=${1:?usage: herdr-team TEAM_FILE | --teams | --journal TEAM [WORD] | --session ID [WORD]}
+# team_here FOLDER: the known teams led from this folder; if there are none, the teams with all their projects in it
+team_here() {
+  for how in lead all; do
+    found=$(for f in "$root"/*/team.tsv; do
+      [ -f "$f" ] || continue
+      cut -f2 "$f" | { [ "$how" = lead ] && head -n 1 || cat; } | while read -r p; do
+        p=$(cd "$p" 2>/dev/null && pwd -P)/
+        case $how:$p in lead:"$1/" | all:"$1/"*) ;; *) echo no; break ;; esac
+      done | grep -q no || basename "$(dirname "$f")"
+    done)
+    [ -z "$found" ] || { printf '%s\n' "$found"; return; }
+  done
+}
+
+case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD]" >&2; exit 2 ;; esac
+if [ $# -gt 0 ]; then
+  team=$1
+  label=$(basename "$team" .txt)
+else
+  here=$(pwd -P)
+  label=$(basename "$here")
+  team=$here/$label.txt
+  if [ ! -f "$team" ]; then
+    label=$(team_here "$here")
+    case $label in
+    "") echo "herdr-team: no team here: neither $team nor a team started before with its lead in this folder" >&2; exit 3 ;;
+    *"
+"*) printf 'herdr-team: several teams here, start one by its file:\n%s\n' "$label" >&2; exit 1 ;;
+    esac
+    team=$root/$label/team.tsv
+  fi
+  if ! "$herdr" api snapshot </dev/null >/dev/null 2>&1; then # Herdr is not running yet
+    nohup "$herdr" server </dev/null >/dev/null 2>&1 &
+    for _ in 1 2 3 4 5 6 7 8 9 10; do sleep 0.5; "$herdr" api snapshot </dev/null >/dev/null 2>&1 && break; done
+  fi
+fi
 [ -f "$team" ] || { echo "herdr-team: no such file: $team" >&2; exit 1; }
-label=$(basename "$team" .txt)
 dir="$root/$label"
 mkdir -p "$dir" || exit 1
 # NAME<TAB>PATH<TAB>ROLE, ~ expanded
@@ -200,7 +237,7 @@ EOF
   if [ "$1" = "$lead" ]; then after="Your own session is not cleared after it."
   else after="End your turn after it: the session is cleared, and what is not in the summary is gone from your memory."; fi
   cat <<EOF
-7. When a task is finished, its result is sent to whoever is waiting and you wait for nothing yourself, record it in the team journal with the last command of the turn: $self --done $label $1 "<summary>". ${after} Write up to ten lines: what was asked and by whom, what you did, decisions and their reasons, files, changed contracts, how it was checked, what is left. Don't record while you wait for an agent, for the user's decision or for a running command, and don't record a mere answer or a report you have read.
+7. When a task is finished, its result is sent to whoever is waiting and you wait for nothing yourself, record it in the team journal with the last command of the turn: $self --done $label $1 "<summary>". ${after} Write up to ten lines: what was asked and by whom, what you did, decisions and their reasons, changed contracts, how it was checked, what is left; then the main files, one per line as "path: what changed there and why" (the user sees these lines next to the diff of the file). Don't record while you wait for an agent, for the user's decision or for a running command, and don't record a mere answer or a report you have read.
 8. The journal knows who did what and in which session: $self --journal $label [word]. An agent's memory starts over after each task, so continue finished work from its journal entry. If the entry is not enough to understand the problem, or the first fix didn't work, don't guess: read what happened in the old session and find what got lost: $self --session <session id> [word] (the conversation in short, or only the parts with that word).
 EOF
   if [ "$1" = "$lead" ]; then
@@ -253,9 +290,15 @@ printf '%s\n' "$members" | while IFS=$tab read -r name path role; do
   fi
   [ -n "$pane" ] || { echo "$name: could not create a tab in $path"; continue; }
   "$herdr" pane rename "$pane" "$(basename "$path")" </dev/null >/dev/null
+  # the lead goes on with its latest conversation: it is never cleared; the others start clean, from the journal
+  resume=
+  if $leads_team; then
+    last=$(jq -r '.sessions[-1]? // empty' "$dir/$name.session.json" 2>/dev/null)
+    for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$last.jsonl"; do [ -n "$last" ] && [ -f "$f" ] && resume=$last; done
+  fi
   # a fresh shell takes a moment before it accepts a command
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    out=$("$herdr" agent start "$name" --kind claude --pane "$pane" -- \
+    out=$("$herdr" agent start "$name" --kind claude --pane "$pane" -- ${resume:+--resume "$resume"} \
       --append-system-prompt-file "$dir/$name.md" --settings "$dir/$name.settings.json" </dev/null 2>&1)
     case $out in *agent_pane_busy*) sleep 1 ;; *) break ;; esac
   done
@@ -275,3 +318,10 @@ printf '%s\n' "$leads" | while IFS=$tab read -r t l; do
     | .permissions.allow = $a + (["Bash(herdr agent prompt \($n):*)", "Bash(herdr agent wait \($n):*)"] - $a)' "$f") &&
     printf '%s\n' "$new" > "$f"
 done
+
+# started from the folder of the team: show its lead
+if [ $# -eq 0 ]; then
+  "$herdr" agent focus "$lead" </dev/null >/dev/null 2>&1
+  if [ "$HERDR_ENV" != 1 ] && [ -t 0 ] && [ -t 1 ]; then exec "$herdr"; fi
+fi
+exit 0

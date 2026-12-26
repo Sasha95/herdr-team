@@ -32,13 +32,13 @@ esac
 `,
     { mode: 0o755 },
   );
-  const runIn = (input, extra, ...args) =>
+  const runIn = (input, { cwd = home, ...extra }, ...args) =>
     execFileSync("sh", [self, ...args], {
       env: {
         ...process.env, HOME: home, XDG_STATE_HOME: path.join(home, "state"), HERDR_BIN_PATH: fake, TZ: "UTC",
         CLAUDE_CONFIG_DIR: "", CLAUDE_CODE_SESSION_ID: "", HERDR_TEAM_CLEAR_DELAY: "0", ...extra,
       },
-      cwd: home,
+      cwd,
       input,
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
@@ -231,4 +231,47 @@ test("the session is cleared only when the turn ended with a recorded task", () 
   runIn('{"source":"clear","session_id":"s1"}', {}, "--hook-start", "app", "api");
   cleared("api", [said("hi"), answer("hi")]);
   assert.strictEqual(JSON.parse(read("app", "api.session.json")).cleared, false);
+});
+
+test("without a file: the team of this folder, its lead goes on with its latest conversation", () => {
+  const { home, run, runIn, teamFile, state } = setup();
+  for (const d of ["cards/web", "cards/bff", "other"]) fs.mkdirSync(path.join(home, d), { recursive: true });
+  const here = (dir) => runIn("", { cwd: path.join(home, dir), HERDR_ENV: "1" });
+  const status = (dir) => {
+    try {
+      here(dir);
+    } catch (e) {
+      return [e.status, e.stderr];
+    }
+  };
+  assert.deepStrictEqual(status("cards")[0], 3); // no team is known here
+
+  // a file named after the folder
+  fs.writeFileSync(path.join(home, "cards", "cards.txt"), "cards ~/cards Cards: the lead\nweb ~/cards/web Frontend\nbff ~/cards/bff Backend for it\n");
+  const out = here("cards");
+  assert.match(out, /^cards: agent_started .*\nweb: agent_started .*\nbff: agent_started .*\n$/);
+  const calls = () => fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n");
+  assert.strictEqual(calls().at(-1), "agent focus cards");
+
+  // the file is gone: the team is known by the folder of its lead; the lead resumes, the others start clean
+  fs.rmSync(path.join(home, "cards", "cards.txt"));
+  runIn('{"source":"startup","session_id":"s1"}', {}, "--hook-start", "cards", "cards");
+  runIn('{"source":"startup","session_id":"s2"}', {}, "--hook-start", "cards", "web");
+  fs.mkdirSync(path.join(home, ".claude", "projects", "p"), { recursive: true });
+  for (const s of ["s1", "s2"]) fs.writeFileSync(path.join(home, ".claude", "projects", "p", s + ".jsonl"), "");
+  fs.rmSync(path.join(home, "calls"));
+  here("cards");
+  const starts = calls().filter((c) => c.startsWith("agent start"));
+  assert.deepStrictEqual(starts.map((c) => c.split(" -- ")[1].split(" ").slice(0, 2).join(" ")), [
+    "--resume s1", "--append-system-prompt-file " + state("cards", "web.md"), "--append-system-prompt-file " + state("cards", "bff.md"),
+  ]);
+  assert.strictEqual(status("other")[0], 3);
+
+  // no lead in this folder itself, but all the projects are in it
+  fs.mkdirSync(path.join(home, "shop", "web"), { recursive: true });
+  fs.mkdirSync(path.join(home, "shop", "api"), { recursive: true });
+  run(teamFile("store", "shop-web ~/shop/web Frontend\nshop-api ~/shop/api API\n"));
+  assert.match(here("shop"), /^shop-web: /);
+  run(teamFile("store2", "s2-web ~/shop/web Frontend\n"));
+  assert.match(status("shop")[1], /several teams here[^]*store\nstore2/);
 });

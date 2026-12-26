@@ -60,7 +60,9 @@ test("installs the hook, its three settings entries and the sidebar rows once, k
   assert.strictEqual(read(".config", "herdr", "config.toml"), "onboarding = false\n" + rows);
   assert.match(again, /hook already registered/);
   assert.match(again, /sidebar rows already configured/);
-  assert.deepStrictEqual(read("calls").trim().split("\n"), ["config check", "server reload-config", "server reload-config"]);
+  const link = `plugin link ${path.join(__dirname, "diff-window")}`;
+  assert.deepStrictEqual(read("calls").trim().split("\n"), ["config check", "server reload-config", link, "server reload-config", link]);
+  assert.match(again, /diff window: linked/);
 });
 
 test("a config herdr rejects is put back as it was", () => {
