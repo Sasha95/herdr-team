@@ -25,7 +25,8 @@ case "$1 $2" in
   "tab create") echo '{"result":{"root_pane":{"pane_id":"w1:p2"}}}' ;;
   "pane split") echo '{"result":{"pane":{"pane_id":"w1:p9"}}}' ;;
   "agent start")
-    if [ -f '${home}/busy' ]; then echo '{"result":{"type":"agent_started"}}'
+    if [ -f '${home}/asks' ]; then echo '{"error":{"message":"timed out"}}'
+    elif [ -f '${home}/busy' ]; then echo '{"result":{"type":"agent_started"}}'
     else touch '${home}/busy'; echo '{"error":{"code":"agent_pane_busy"}}'; fi ;;
   "agent get") printf '{"result":{"agent":{"agent_status":"%s"}}}' "$(cat '${home}/status' 2>/dev/null || echo idle)" ;;
 esac
@@ -54,6 +55,9 @@ esac
   return { home, run, runIn, teamFile, state, read, allow };
 }
 
+// what the starts print, sorted: they run at the same time
+const lines = (out) => out.trim().split("\n").sort();
+
 const app = "# name path role\nweb  ~/web   Next.js frontend: pages,  components\n\napi  ~/api   Node.js API\nworker ~/worker Background jobs\n";
 const may = (...names) => names.flatMap((n) => [`Bash(herdr agent prompt ${n}:*)`, `Bash(herdr agent wait ${n}:*)`]);
 const own = (team, name) => [`Bash(${self} --done ${team} ${name}:*)`, `Bash(${self} --journal ${team}:*)`, `Bash(${self} --session:*)`];
@@ -62,20 +66,23 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   const { home, run, teamFile, state, read, allow } = setup();
   fs.mkdirSync(path.join(home, ".claude", "hooks"), { recursive: true });
   fs.writeFileSync(path.join(home, ".claude", "hooks", "agent-graph.py"), "");
-  const out = run(teamFile("app", app));
+  const out = lines(run(teamFile("app", app)));
 
   const rules = state("app");
   const start = (name, pane) =>
     `agent start ${name} --kind claude --pane ${pane} -- --append-system-prompt-file ${rules}/${name}.md --settings ${rules}/${name}.settings.json`;
-  assert.strictEqual(out, `web: agent_started (w1:p1, ${home}/web)\napi: already running\nworker: agent_started (w1:p2, ${home}/worker)\n`);
-  assert.deepStrictEqual(fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n"), [
+  assert.deepStrictEqual(out, ["api: already running", `web: agent_started (w1:p1, ${home}/web)`, `worker: agent_started (w1:p2, ${home}/worker)`]);
+  // the agents start at the same time, so only the order of the other calls is fixed
+  const calls = fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n");
+  const starts = calls.filter((c) => c.startsWith("agent start"));
+  assert.deepStrictEqual([...new Set(starts)].sort(), [start("web", "w1:p1"), start("worker", "w1:p2")]);
+  assert.ok(starts.length > 2); // one found its shell busy and was repeated
+  assert.deepStrictEqual(calls.filter((c) => !c.startsWith("agent start")), [
     "api snapshot",
     "workspace list",
     `workspace create --cwd ${home}/web --label app --no-focus`,
     "tab rename w1:t1 web",
     "pane rename w1:p1 web",
-    start("web", "w1:p1"),
-    start("web", "w1:p1"),
     "pane split --pane w1:p1 --direction right --no-focus",
     `pane run w1:p9 python3 '${home}/.claude/hooks/agent-graph.py' --team 'app'`,
     "api snapshot",
@@ -83,7 +90,6 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
     "workspace list",
     `tab create --workspace w1 --cwd ${home}/worker --label worker --no-focus`,
     "pane rename w1:p2 worker",
-    start("worker", "w1:p2"),
   ]);
   // every teammate may message and wait for each of the others; the lead (first line) may also list the teams
   assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), ...own("app", "web"), `Bash(${self} --teams)`]);
@@ -322,9 +328,11 @@ test("without a file: the team of this folder, its lead goes on with its latest 
   // a file named after the folder
   fs.writeFileSync(path.join(home, "cards", "cards.txt"), "cards ~/cards Cards: the lead\nweb ~/cards/web Frontend\nbff ~/cards/bff Backend for it\n");
   const out = here("cards");
-  assert.match(out, /^cards: agent_started .*\nweb: agent_started .*\nbff: agent_started .*\n$/);
+  assert.match(lines(out).join("\n"), /^bff: agent_started .*\ncards: agent_started .*\nweb: agent_started .*$/);
   const calls = () => fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n");
-  assert.strictEqual(calls().at(-1), "agent focus cards");
+  // the lead is shown before the other tabs are made
+  const focus = calls().indexOf("tab focus w1:t1");
+  assert.ok(focus > 0 && focus < calls().findIndex((c) => c.startsWith("workspace create") && c.includes("/cards/web")));
 
   // the file is gone: the team is known by the folder of its lead; the lead resumes, the others start clean
   fs.rmSync(path.join(home, "cards", "cards.txt"));
@@ -335,8 +343,8 @@ test("without a file: the team of this folder, its lead goes on with its latest 
   fs.rmSync(path.join(home, "calls"));
   here("cards");
   const starts = calls().filter((c) => c.startsWith("agent start"));
-  assert.deepStrictEqual(starts.map((c) => c.split(" -- ")[1].split(" ").slice(0, 2).join(" ")), [
-    "--resume s1", "--append-system-prompt-file " + state("cards", "web.md"), "--append-system-prompt-file " + state("cards", "bff.md"),
+  assert.deepStrictEqual(starts.map((c) => c.split(" -- ")[1].split(" ").slice(0, 2).join(" ")).sort(), [
+    "--append-system-prompt-file " + state("cards", "bff.md"), "--append-system-prompt-file " + state("cards", "web.md"), "--resume s1",
   ]);
   assert.strictEqual(status("other")[0], 3);
 
@@ -344,7 +352,20 @@ test("without a file: the team of this folder, its lead goes on with its latest 
   fs.mkdirSync(path.join(home, "shop", "web"), { recursive: true });
   fs.mkdirSync(path.join(home, "shop", "api"), { recursive: true });
   run(teamFile("store", "shop-web ~/shop/web Frontend\nshop-api ~/shop/api API\n"));
-  assert.match(here("shop"), /^shop-web: /);
+  assert.match(here("shop"), /^shop-web: /m);
   run(teamFile("store2", "s2-web ~/shop/web Frontend\n"));
   assert.match(status("shop")[1], /several teams here[^]*store\nstore2/);
+});
+
+test("a lead that stops at a question of Claude Code: the graph and the other agents come up anyway", () => {
+  const { home, runIn } = setup();
+  fs.mkdirSync(path.join(home, ".claude", "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".claude", "hooks", "agent-graph.py"), "");
+  fs.writeFileSync(path.join(home, "asks"), "");
+  fs.mkdirSync(path.join(home, "duo"));
+  fs.writeFileSync(path.join(home, "duo", "duo.txt"), "duo ~/duo Lead\nduo-web ~/duo/web Frontend\n");
+  assert.match(runIn("", { cwd: path.join(home, "duo"), HERDR_ENV: "1" }), /^duo: timed out/m);
+  const calls = fs.readFileSync(path.join(home, "calls"), "utf8");
+  assert.match(calls, /^pane run w1:p9 python3 .*--team 'duo'$/m);
+  assert.match(calls, /^agent start duo-web /m);
 });
