@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the agent-graph hook into Claude Code and its sidebar rows into Herdr.
+# Installs the agent-graph hook into Claude Code, its sidebar rows and the diff window into Herdr.
 # Safe to run again: whatever is already in place is left alone.
 set -e
 cd "$(dirname "$0")"
@@ -58,4 +58,12 @@ EOF
   fi
 fi
 "$herdr" server reload-config >/dev/null 2>&1 || true
+
+# 4. the window with an agent's git diff, which the team graph opens; Herdr runs it from this folder
+if "$herdr" plugin link "$PWD/diff-window" >/dev/null 2>&1; then
+  echo "diff window: linked to herdr from $PWD/diff-window"
+else
+  echo "diff window: herdr did not link it, see: $herdr plugin link '$PWD/diff-window'" >&2
+fi
+command -v hunk >/dev/null || echo "diff window: Hunk shows the changes in it, install it: brew install hunk (or npm install -g hunkdiff)"
 echo "Done. Agents started before the installation will show their links after a restart."

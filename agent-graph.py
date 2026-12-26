@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Live, animated graph of one Herdr agent team: who sends what to whom, inside the team and to other teams.
 
-  agent-graph.py [--team NAME]       view (click an agent or a line, or ↑↓ and Enter, to read it whole · Esc back · q quit)
+  agent-graph.py [--team NAME]       view. Keys for the picked agent, at first the lead: d git diff, m write to it, c clear
+                                     its context, x stop it; ←→, Tab or its number pick another. A click on an agent: its git diff.
+                                     The bottom line shows what the keys do now
   agent-graph.py open [--team NAME]  split the calling pane to the right and start the view there
   agent-graph.py log SENDER          hook side: Claude Code PreToolUse JSON on stdin -> team message log
-  agent-graph.py statusline          Claude Code statusLine of a teammate: branch and context use -> state file,
+  agent-graph.py statusline [TEAM NAME]  Claude Code statusLine of a teammate: branch and context use -> state file,
                                      sidebar tokens $branch and $ctx, and the status line itself
   agent-graph.py selftest
 
@@ -14,6 +16,8 @@ lead first. Only messages between agents that are in herdr-teams are logged, to
 Finished tasks come from the team journal, <team>/journal.jsonl, and the start of each agent's session from
 <team>/<agent>.session.json, both written by herdr-team.
 """
+import codecs
+import functools
 import glob
 import json
 import math
@@ -23,6 +27,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import textwrap
@@ -38,6 +43,7 @@ HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
 
 FPS, FLY, LABEL_S, FLASH_S, TYPE_S = 15, 1.5, 4.0, 0.8, 1.2
 STUCK_S, LONG_S = 60, 900  # a wait turns red: after a minute if nobody is working on it, else gradually over 15 minutes
+CTX_WARN = 75  # percent: the context is worth clearing before Claude Code compacts it itself, at 83% of a 200k window
 GUEST_TTL = 3600  # another team leaves the graph after an hour without messages; its messages stay in the feed
 TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 TEXT, SUB, DIM, FAINT, WHITE = (205, 214, 244), (166, 173, 200), (127, 132, 156), (69, 71, 90), (245, 245, 250)
@@ -76,6 +82,15 @@ def members(team):
         pass
     names = sorted(os.path.basename(p)[:-3] for p in glob.glob(os.path.join(TEAMS, glob.escape(team), "*.md")))
     return sorted(names, key=lambda n: not n.endswith("-lead"))
+
+
+def projects(team):
+    """{agent: path of its project}, from team.tsv."""
+    try:
+        with open(os.path.join(TEAMS, team, "team.tsv"), encoding="utf-8") as f:
+            return dict(line.split("\t")[:2] for line in f if line.count("\t"))
+    except OSError:
+        return {}
 
 
 def log_path(team):
@@ -167,27 +182,136 @@ def window_of(model):
     return known.get(model) or next((size for m, size in known.items() if m.split("[")[0] == model), None)
 
 
+def git(cwd, *args):
+    """Output of a git command, "" if it failed."""
+    try:
+        done = subprocess.run(["git", "-C", cwd, *args], capture_output=True, encoding="utf-8", errors="surrogateescape", timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
 def git_branch(cwd):
     """Current branch of the repository at cwd, "@sha" when detached, None outside git."""
-    def git(*args):
-        try:
-            done = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=3)
-        except (OSError, subprocess.SubprocessError):
-            return ""
-        return done.stdout.strip() if done.returncode == 0 else ""
     if not cwd:
         return None
-    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    branch = git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
     if branch == "HEAD":
-        return "@" + git("rev-parse", "--short", "HEAD")
+        return "@" + git(cwd, "rev-parse", "--short", "HEAD")
     return branch or None
+
+
+@functools.lru_cache(4096)
+def count_lines(path, mtime, size):
+    """Lines of a new file; the time and the size are here for the cache."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(1 << 20)
+    except OSError:
+        return 0
+    return 0 if b"\0" in data[:8000] else data.count(b"\n") + (data[-1:] not in (b"", b"\n"))
+
+
+def changes(cwd):
+    """What the diff window will show for this folder, in numbers: {"files", "added", "deleted", "committed": all of it is
+    in the commits of the branch, "top", "repo", "touched": paths changed since the main branch}, None outside git."""
+    where = git(cwd, "rev-parse", "--show-toplevel", "--git-common-dir", "HEAD").split("\n") if cwd else []
+    if len(where) != 3:
+        return None
+    top, repo, head = where[0], os.path.realpath(os.path.join(cwd, where[1])), where[2]
+
+    def count(*args):  # diff-index and diff-tree: unlike git diff, they never lock the index, the agent may be committing
+        rows = re.findall(r"(?:^|\0)(\d+|-)\t(\d+|-)\t", git(top, *args, "--numstat", "-z", "-M", "--no-ext-diff") + "\0")
+        return [len(rows)] + [sum(int(r[k]) for r in rows if r[k] != "-") for k in (0, 1)]
+    new = [p for p in git(top, "ls-files", "-o", "--exclude-standard", "-z").split("\0") if p]
+    total, committed = count("diff-index", head), False
+    for path in new:
+        full = os.path.join(top, path)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        total[0] += 1
+        total[1] += count_lines(full, st.st_mtime_ns, st.st_size) if stat.S_ISREG(st.st_mode) else 0
+    fork = next(filter(None, (git(top, "merge-base", head, main) for main in
+                              ("origin/HEAD", "origin/main", "origin/master", "main", "master"))), "")
+    if not total[0] and fork and fork != head:
+        total, committed = count("diff-tree", "-r", fork, head), True
+    touched = {p for p in git(top, "diff-index", "--name-only", "-z", fork or head).split("\0") if p} | set(new)
+    return {"files": total[0], "added": total[1], "deleted": total[2], "committed": committed,
+            "top": top, "repo": repo, "touched": touched}
+
+
+def overlaps(changed):
+    """{agent: agents that have changed the same files}: in other worktrees of the same repository. Agents in one folder
+    are left out: git can't tell whose change it is."""
+    found = {}
+    for a, x in changed.items():
+        for b, y in changed.items():
+            if a != b and x["repo"] == y["repo"] and x["top"] != y["top"] and x["touched"] & y["touched"]:
+                found.setdefault(a, []).append(b)
+    return found
+
+
+def open_changes(folders, about):
+    """Open the window with the git diff of the first of these folders that is a repository: diff-window/, a Herdr
+    popup. about: variables for it. Returns what went wrong, None if it is open."""
+    folder = next((f for f in folders if git_branch(f)), folders[-1] if folders else None)
+    if not folder:
+        return "the folder of this agent is not known"
+    # Herdr's own PATH may lack hunk
+    env = [f"{k}={os.environ[k]}" for k in ("PATH", "HERDR_TEAM_DIFF") if os.environ.get(k)] + [f"{k}={v}" for k, v in about.items()]
+    try:
+        done = subprocess.run([HERDR, "plugin", "pane", "open", "--plugin", "herdr-team", "--entrypoint", "changes",
+                               "--cwd", folder, *(x for e in env for x in ("--env", e))], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e)
+    said = done.stdout + done.stderr
+    if "plugin_not_found" in said or "plugin_manifest_unavailable" in said:
+        return "the diff window is not installed: run ./install.sh of herdr-team"
+    if "ui_busy" in said:
+        return "Herdr shows another window: close it first"
+    return None if done.returncode == 0 and '"error"' not in said else clean(said) or "Herdr could not open the diff window"
+
+
+def said(done):
+    """What a command has printed, on one line; for an error of Herdr, its message."""
+    out = (done.stderr + done.stdout).strip()
+    try:
+        return clean(json.loads(out)["error"]["message"])
+    except (ValueError, KeyError, TypeError):
+        return clean(out)
+
+
+def tell(*command):
+    """herdr agent prompt | send-keys …: returns what went wrong, None if it is done."""
+    try:
+        done = subprocess.run([HERDR, "agent", *command], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e)
+    if "agent_blocked" in done.stdout + done.stderr:
+        return "it is waiting for your decision, answer it first"
+    return None if done.returncode == 0 else said(done) or "Herdr could not do it"
+
+
+def ask_to_clear(team, name):
+    """herdr-team --clear: the agent writes down what is open, then its session is cleared. Returns what went wrong."""
+    try:  # where herdr-team is: the agent's own hooks call it
+        with open(os.path.join(TEAMS, team, f"{name}.settings.json"), encoding="utf-8") as f:
+            script = shlex.split(json.load(f)["hooks"]["Stop"][0]["hooks"][0]["command"])[0]
+        done = subprocess.run([script, "--clear", team, name], capture_output=True, text=True, timeout=30)
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return "run herdr-team again: this team was started by an older version"
+    except subprocess.SubprocessError as e:
+        return str(e)
+    return None if done.returncode == 0 else said(done) or "herdr-team could not do it"
 
 
 def ctx_icon(pct):
     return "○◔◑◕●"[sum(pct >= p for p in (20, 45, 70, 90))]
 
 
-def statusline(data):
+def statusline(data, team="", name=""):
     """Run by Claude Code as the statusLine command of a teammate (JSON on stdin), prints the status line."""
     cw = data.get("context_window") or {}
     size, pct = cw.get("context_window_size") or 0, cw.get("used_percentage")
@@ -220,7 +344,10 @@ def statusline(data):
         with open(WINDOWS, "w", encoding="utf-8") as f:
             json.dump({**windows(), model_id: size}, f)
     model = (data.get("model") or {}).get("display_name") or ""
-    print(" · ".join(x for x in (f"⎇ {status['branch']}" if status["branch"] else "", ctx, model) if x))
+    who = f"{name}, {'lead of' if members(team)[:1] == [name] else 'team'} {team}" if name else ""
+    spent = session_spent(data.get("session_id") or "", pane) if pane else 0
+    print(" · ".join(x for x in (who, f"⎇ {status['branch']}" if status["branch"] else "", ctx,
+                                 f"Σ{short(spent)} this session" if spent else "", model) if x))
 
 
 def transcript_tokens(session_id):
@@ -252,6 +379,58 @@ def short(n):
     return f"{n / 1e6:.1f}M" if n >= 999500 else f"{n / 1e3:.0f}k" if n >= 1000 else str(n)
 
 
+def transcripts(sid):
+    """The transcript of a session and those of its subagents."""
+    root = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects", "*", glob.escape(sid))
+    return glob.glob(root + ".jsonl") + glob.glob(os.path.join(root, "subagents", "*.jsonl")) if sid else []
+
+
+def used_by(message):
+    return sum(message["usage"].get(k) or 0 for k in (*TOKENS, "output_tokens"))
+
+
+def session_spent(sid, pane):
+    """Tokens a session has used, for the status line. It is a new process each time, so how far the transcripts are read is
+    kept in a file: {"sid", "files": {path: [position, tokens, id of the last answer, its tokens]}}."""
+    kept = os.path.join(LOGS, f"spent-{pane}.json")
+    try:
+        with open(kept, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    if state.get("sid") != sid:
+        state = {"sid": sid, "files": {}}
+    before = json.dumps(state)
+    for path in transcripts(sid):
+        pos, total, last, used = state["files"].get(path, [0, 0, "", 0])
+        try:
+            with open(path, "rb") as f:
+                f.seek(pos)
+                chunk = f.read()
+        except OSError:
+            continue
+        chunk = chunk[:chunk.rfind(b"\n") + 1]
+        for line in chunk.split(b"\n"):
+            if b'"usage"' not in line:
+                continue
+            try:
+                message = json.loads(line)["message"]
+                n, mid = used_by(message), message["id"]
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            total, last, used = total + n - (used if mid == last else 0), mid, n  # one answer takes several lines
+        state["files"][path] = [pos + len(chunk), total, last, used]
+    if json.dumps(state) != before:
+        try:
+            os.makedirs(LOGS, exist_ok=True)
+            with open(f"{kept}.{os.getpid()}", "w", encoding="utf-8") as f:
+                json.dump(state, f)
+            os.replace(f.name, kept)
+        except OSError:
+            pass
+    return sum(total for _, total, *_ in state["files"].values())
+
+
 class Spent:
     """Tokens the agents have used today, output and cached input included: from the transcripts of their sessions."""
 
@@ -261,8 +440,7 @@ class Spent:
     def today(self, sessions):
         day, total = datetime.now().date(), 0
         for sid in sessions:
-            root = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects", "*", glob.escape(sid))
-            for path in glob.glob(root + ".jsonl") + glob.glob(os.path.join(root, "subagents", "*.jsonl")):
+            for path in transcripts(sid):
                 total += sum(n for d, n in self.read(path).values() if d == day)
         return total
 
@@ -284,7 +462,7 @@ class Spent:
             try:
                 e = json.loads(line)
                 message, stamp = e["message"], datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00"))
-                used = sum(message["usage"].get(k) or 0 for k in (*TOKENS, "output_tokens"))
+                used = used_by(message)
                 f["seen"][message["id"]] = (stamp.astimezone().date(), used)  # one answer takes several lines
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
@@ -340,6 +518,7 @@ class Agents(threading.Thread):
         super().__init__(daemon=True)
         self.by_name, self.status, self.slow, self.sessions = {}, {}, {}, {}
         self.spent, self.meter = {}, Spent()
+        self.changes, self.overlaps = {}, {}
 
     def run(self):
         tick = 0
@@ -353,6 +532,10 @@ class Agents(threading.Thread):
             self.sessions = {n: session_state(n) for n in self.by_name}
             if tick % 4 == 0:
                 self.spent = {n: self.meter.today(s.get("sessions") or []) for n, s in self.sessions.items()}
+                found = {n: changes((self.status.get(n) or {}).get("cwd") or a.get("foreground_cwd") or a.get("cwd"))
+                         for n, a in self.by_name.items() if team_of(n)}
+                self.changes = {n: c for n, c in found.items() if c}
+                self.overlaps = overlaps(self.changes)
             tick += 1
             time.sleep(1.5)
 
@@ -427,12 +610,12 @@ class Canvas:
             self.put(cx, cy, chr(0x2800 + bits), fg)
         self.dots = {}
 
-    def box(self, x, y, bw, bh, border, dashed=False):
-        h, v = ("┄", "┆") if dashed else ("─", "│")
-        self.put(x, y, "╭" + h * (bw - 2) + "╮", border)
+    def box(self, x, y, bw, bh, border, dashed=False, heavy=False):
+        h, v, a, b, c, d = "━┃┏┓┗┛" if heavy else "┄┆╭╮╰╯" if dashed else "─│╭╮╰╯"
+        self.put(x, y, a + h * (bw - 2) + b, border)
         for r in range(1, bh - 1):
             self.put(x, y + r, v + " " * (bw - 2) + v, border)
-        self.put(x, y + bh - 1, "╰" + h * (bw - 2) + "╯", border)
+        self.put(x, y + bh - 1, c + h * (bw - 2) + d, border)
 
     def frame(self):
         out, last = [], None
@@ -477,13 +660,26 @@ class View:
             self.agents.start()
         self.packets, self.sel, self.top, self.modal, self.mscroll = [], None, 0, False, 0
         self.boxes, self.rows = {}, []  # what is where on the screen, for clicks: node -> box, (first line, last line, item)
+        self.projects, self.busy, self.notice = projects(team), None, ("", 0)  # the notice: text, shown until
+        self.picked = self.names[0]  # the agent the keys d, m, c and x are for: there is always one
+        self.draft = None  # the message being typed to it
+        self.confirm = False  # c was pressed: clear its context?
 
     # input
     def key(self, k):
         ev = self.items
+        if self.draft is not None:
+            self.type(k)
+            return True
+        asked, self.confirm = self.confirm, False
+        if asked and k in ("\r", "\n", "\x1b"):
+            if k != "\x1b":
+                self.clear(self.picked)
+            return True
         if isinstance(k, tuple):
             self.click(*k)
             return True
+        k = {"в": "d", "й": "q", "ь": "m", "с": "c", "ч": "x"}.get(k, k)  # the same keys in the Russian layout
         if self.modal:
             if k in ("\x1b", "\r", "\n", "q"):
                 self.modal = False
@@ -494,7 +690,29 @@ class View:
             return True
         if k == "q":
             return False
-        if k == "UP" and ev:
+        if k in "123456789" and int(k) <= len(self.names):
+            name = self.names[int(k) - 1]
+            if name == self.picked and self.sel is None:
+                self.show_changes(name)
+            self.picked, self.sel = name, None
+        elif k in ("RIGHT", "\t", "LEFT", "BACKTAB"):
+            at = self.names.index(self.picked) + (-1 if k in ("LEFT", "BACKTAB") else 1)
+            self.picked, self.sel = self.names[at % len(self.names)], None
+        elif k == "d" or k in ("\r", "\n") and self.sel is None:
+            self.show_changes(self.picked)
+        elif k in ("m", "c", "x") and self.agents.by_name and self.picked not in self.agents.by_name:
+            self.notice = (f"{self.picked} is not running", time.time() + 8)
+        elif k == "m":
+            self.draft, self.sel = "", None
+        elif k == "x" and self.status(self.picked) != "working":
+            self.notice = (f"{self.picked} is not working now", time.time() + 8)
+        elif k == "x":
+            self.stop(self.picked)
+        elif k == "c" and self.cleared(self.picked):
+            self.notice = (f"{self.picked}: its context is clean already", time.time() + 8)
+        elif k == "c":
+            self.confirm, self.sel = True, None
+        elif k == "UP" and ev:
             self.sel = len(ev) - 1 if self.sel is None else max(0, self.sel - 1)
         elif k == "DOWN" and self.sel is not None:
             self.sel = None if self.sel >= len(ev) - 1 else self.sel + 1
@@ -504,19 +722,95 @@ class View:
             self.sel = None
         return True
 
+    def type(self, k):
+        """A key while a message is being typed: Enter sends it, Esc drops it."""
+        if k in ("\r", "\n"):
+            text, self.draft = self.draft.strip(), None
+            if text:
+                self.message(self.picked, text)
+        elif k == "\x1b":
+            self.draft = None
+        elif k in ("\x7f", "\b"):
+            self.draft = self.draft[:-1]
+        elif k == "\x17":  # Ctrl+W, Option+Backspace
+            self.draft = re.sub(r"\S*\s*$", "", self.draft)
+        elif k == "\x15":  # Ctrl+U
+            self.draft = ""
+        elif isinstance(k, str) and k.startswith(PASTE):
+            self.draft += k[len(PASTE):].replace("\r\n", "\n").replace("\r", "\n")
+        elif isinstance(k, str) and len(k) == 1 and k.isprintable():
+            self.draft += k
+
+    def later(self, notice, work):
+        """Off the frame loop: a herdr call takes a few hundred ms. work returns what to say when it is done."""
+        def run():
+            self.notice = (work() or "", time.time() + 8)
+        self.notice = (notice, time.time() + 8)
+        self.busy = threading.Thread(target=run, daemon=True)
+        self.busy.start()
+
+    def message(self, name, text):
+        def work():
+            # the space: a message may start with a dash, and it is not an option of herdr
+            problem = tell("prompt", name, " " * text.startswith("-") + text)
+            if problem and self.draft is None and self.picked == name:  # do not lose what was typed
+                self.draft = text
+            return f"{name}: {problem}" if problem else f"sent to {name}"
+        self.later(f"sending to {name}…", work)
+
+    def clear(self, name):
+        def work():
+            problem = ask_to_clear(self.team, name)
+            return f"{name}: {problem}" if problem else f"{name} writes down what is open, then its context is cleared"
+        self.later(f"asking {name} to write down what is open…", work)
+
+    def stop(self, name):
+        """Interrupt its turn, as Esc does in its own pane: the context stays."""
+        def work():
+            problem = tell("send-keys", name, "esc")
+            return f"{name}: {problem}" if problem else f"{name} is stopped, m - tell it what to do"
+        self.later(f"stopping {name}…", work)
+
+    def cleared(self, name):
+        """Cleared, and nothing has been asked of it since."""
+        return bool((self.agents.sessions.get(name) or {}).get("cleared")) and (
+            self.status(name) in ("idle", "done"))
+
+    def status(self, name):
+        return (self.agents.by_name.get(name) or {}).get("agent_status")
+
     def click(self, x, y):
-        """On an agent: its latest finished task, else its latest message. On a line of the feed: that line."""
+        """On an agent: its git diff, in a window over the graph. On another team: its latest message. On a line of the
+        feed: that line."""
         if self.modal:
             self.modal = False
             return
         node = next((n for n, (bx, by, bw, bh) in self.boxes.items() if bx <= x < bx + bw and by <= y < by + bh), None)
+        if node in self.names:
+            self.show_changes(node)
+            return
         if node:
-            mine = [i for i, e in enumerate(self.items) if node in (self.node.get(e["from"]), self.node.get(e["to"]))]
-            hit = next((i for i in reversed(mine) if self.items[i].get("done")), mine[-1] if mine else None)
+            hit = next((i for i in range(len(self.items) - 1, -1, -1)
+                        if node in (self.node.get(self.items[i]["from"]), self.node.get(self.items[i]["to"]))), None)
         else:
             hit = next((i for first, last, i in self.rows if first <= y <= last), None)
         if hit is not None:
             self.sel, self.modal, self.mscroll = hit, True, 0
+
+    def show_changes(self, name):
+        if self.busy and self.busy.is_alive():
+            return
+        self.picked, self.sel = name, None
+        a = self.agents.by_name.get(name) or {}
+        # where the agent works now, which may be a worktree, else its project
+        folders = [(self.agents.status.get(name) or {}).get("cwd"), a.get("foreground_cwd"), a.get("cwd"), self.projects.get(name)]
+        folders = [f for f in folders if f]
+
+        def work():
+            problem = open_changes(folders, {"HERDR_TEAM_AGENT": name,
+                                             "HERDR_TEAM_JOURNAL": os.path.join(TEAMS, self.team, "journal.jsonl")})
+            return problem and f"{name}: {problem}"
+        self.later(f"opening the changes of {name}…", work)
 
     # state
     def place(self, e):
@@ -540,7 +834,8 @@ class View:
 
     def waits(self):
         """{agent: [(whom, since), ...]}: who has asked whom ("[from X, reply needed]") and got no answer yet. A question
-        in return is not an answer. Finishing the task or starting a new session ends the wait of the agent itself."""
+        in return is not an answer. Finishing the task or starting a new session ends the wait of the agent itself, but
+        not when the user has cleared it with the work still open."""
         asked, finished, found = {}, {}, {}
         for e in self.feed.events:
             if e.get("ask"):
@@ -548,7 +843,8 @@ class View:
             else:
                 asked.pop((e["to"], e["from"]), None)
         for e in self.journal.events:
-            finished[e["from"]] = e["ts"]
+            if not e.get("open"):
+                finished[e["from"]] = e["ts"]
         for (a, b), ts in asked.items():
             if ts > max((self.agents.sessions.get(a) or {}).get("ts") or 0, finished.get(a, 0)):
                 found.setdefault(a, []).append((b, ts))
@@ -596,7 +892,7 @@ class View:
         self.packets = [p for p in self.packets if now - p["t0"] < max(LABEL_S, FLY + FLASH_S)]
 
     def layout(self, w, gy0, gy1, now):
-        bh, lw = 6, min(32, w - 2)
+        bh, lw = 7, min(32, w - 2)
         lead, rest = self.names[0], self.names[1:]
         boxes = {lead: ((w - lw) // 2, gy0, lw, bh)}
         y = max(gy1 - bh, gy0 + bh + 3)
@@ -615,7 +911,7 @@ class View:
     def render(self, w, h, now):
         self.tick(now)
         cv = Canvas(w, h)
-        graph_h = min(h - 7, max(14, h // 2))
+        graph_h = min(h - 7, max(16, h // 2))
         gy0, gy1 = 2, 2 + graph_h
         boxes = self.boxes = self.layout(w, gy0, gy1, now)
         center = {n: ((x + bw / 2) * 2, (y + bh / 2) * 4) for n, (x, y, bw, bh) in boxes.items()}
@@ -700,7 +996,8 @@ class View:
         for (px, py), c, t in heads:
             cv.put(int(px // 2), int(py // 4), "●", mix(c, WHITE, 0.5 + 0.5 * math.sin(t * 20)), True)
 
-        self.draw_feed(cv, w, gy1 + 1, h, now)
+        self.draw_feed(cv, w, gy1 + 1, h - 1, now)
+        self.draw_keys(cv, w, h - 1, now)
         if self.modal:
             self.draw_modal(cv, w, h)
         return cv.frame()
@@ -711,6 +1008,8 @@ class View:
         hour = sum(1 for e in self.feed.events if now - e["ts"] < 3600)
         info = f"{hour} in the last hour  {datetime.fromtimestamp(now):%H:%M:%S}"
         cv.put(w - len(info) - 1, 0, info, DIM)
+        if now < self.notice[1]:
+            cv.put(3, 1, cut(self.notice[0], w - 4), STATUS["blocked"][2])
 
     def draw_node(self, cv, name, box, now, st, waits):
         x, y, bw, bh = box
@@ -727,7 +1026,11 @@ class View:
         else:
             border = mix(scol, FAINT, 0.35)
         border = mix(border, WHITE, self.flash(name, now))
-        cv.box(x, y, bw, bh, border, dashed=st == "offline")
+        picked = name == self.picked
+        cv.box(x, y, bw, bh, mix(border, WHITE, 0.4) if picked else border, dashed=st == "offline", heavy=picked)
+        number = self.names.index(name) + 1
+        if number < 10:  # the key that picks it
+            cv.put(x + 2, y, f" {number} ", WHITE if picked else SUB, picked)
         inner = bw - 4
         right = f"{label} {icon}" if inner >= len(name) + len(label) + 3 else icon
         cv.put(x + 2, y + 1, cut(name, inner - len(right) - 1), c, True)
@@ -743,12 +1046,34 @@ class View:
         cv.put(x + 2, y + 2, cut(title, inner), tcol)
         sub = clean(((a or {}).get("tokens") or {}).get("subagents") or "")
         self.draw_branch(cv, x + 2, y + 3, inner, name if a else None, sub)
-        sent = sum(1 for e in self.feed.events if e["from"] == name)
-        got = sum(1 for e in self.feed.events if e["to"] == name)
-        extra, spent = f"⇡{sent} ⇣{got}", self.agents.spent.get(name) if a else None
-        if spent:  # tokens used today; the message counters give way in a narrow box
-            extra = f"Σ{short(spent)}  {extra}" if inner >= len(extra) + 22 else f"Σ{short(spent)}"
-        self.draw_ctx(cv, x + 2, y + 4, inner, name if a else None, extra)
+        spent = self.agents.spent.get(name) if a else None  # tokens used today
+        self.draw_changes(cv, x + 2, y + 4, inner, name)
+        self.draw_ctx(cv, x + 2, y + 5, inner, name if a else None, f"Σ{short(spent)}" if spent else "")
+        if self.full(name):
+            text = " ⚠ clear context " if bw > 20 else " ⚠ "
+            cv.put(x + 2, y + bh - 1, text, STATUS["blocked"][2] if int(now * 2.5) % 2 else STATUS["stuck"][2], True)
+
+    def full(self, name):
+        """Is it time to clear the agent's context?"""
+        return name in self.agents.by_name and ((self.agents.status.get(name) or {}).get("ctx") or 0) >= CTX_WARN
+
+    def draw_changes(self, cv, x, y, width, name):
+        """How much the agent has changed; orange when another agent has changed the same files."""
+        c, others = self.agents.changes.get(name), self.agents.overlaps.get(name)
+        if not c:
+            return
+        if not c["files"]:
+            cv.put(x, y, cut("no changes", width), FAINT)
+            return
+        files = f"{c['files']} file{'s' if c['files'] > 1 else ''}"
+        parts = [("⚠ " + files, STATUS["blocked"][2]) if others else (files, SUB)]
+        parts += [(f" {sign}{short(c[k])}", col) for k, sign, col in (("added", "+", (166, 227, 161)), ("deleted", "−", (243, 139, 168))) if c[k]]
+        for text, col in parts:
+            cv.put(x, y, cut(text, width), mix(col, FAINT, 0.4) if c["committed"] else col, bool(others))
+            x, width = x + len(text), width - len(text)
+        note = "also " + ", ".join(others) if others else "committed" if c["committed"] else ""
+        if width > len(note) or others and width > 5:
+            cv.put(x + 1, y, cut(note, width - 1), STATUS["blocked"][2] if others else DIM)
 
     def draw_branch(self, cv, x, y, width, name, extra=""):
         branch = (self.agents.status.get(name) or {}).get("branch") if name else None
@@ -806,13 +1131,12 @@ class View:
         cv.put(x + 2, y + 2, cut(clean(live[0].get("terminal_title_stripped") or "") if live else "", inner), SUB)
         first = next((n for n in names if n in self.agents.by_name), None)
         self.draw_branch(cv, x + 2, y + 3, inner, first)
-        sent = sum(1 for e in self.feed.events if self.node.get(e["from"]) == key)
-        got = sum(1 for e in self.feed.events if self.node.get(e["to"]) == key)
-        self.draw_ctx(cv, x + 2, y + 4, inner, first, f"⇡{sent} ⇣{got}")
+        self.draw_changes(cv, x + 2, y + 4, inner, first)
+        self.draw_ctx(cv, x + 2, y + 5, inner, first)
 
     def draw_feed(self, cv, w, fy, h, now):
-        title, hint = " messages, ✓ finished tasks ", " click or ↑↓ · Enter · q "
-        cv.put(0, fy, "──" + title + "─" * max(0, w - len(title) - len(hint) - 2) + hint, FAINT)
+        title = " messages, ✓ finished tasks "
+        cv.put(0, fy, "──" + title + "─" * max(0, w - len(title) - 2), FAINT)
         cv.put(2, fy, title, SUB, True)
         rows, ev = h - fy - 1, self.items
         self.rows = []
@@ -838,8 +1162,8 @@ class View:
             cv.put(2, yy, datetime.fromtimestamp(e["ts"]).strftime("%H:%M:%S"), TEXT if picked else DIM)
             x = 12
             cv.put(x, yy, cut(e["from"], nw).rjust(nw), cf, True)
-            cv.put(x + nw + 1, yy, " ✓" if e.get("done") else "━▶", ct if e.get("done") else mix(cf, ct, 0.5))
-            cv.put(x + nw + 4, yy, cut("done" if e.get("done") else e["to"], nw).ljust(nw), ct, True)
+            cv.put(x + nw + 1, yy, " ◌" if e.get("open") else " ✓" if e.get("done") else "━▶", ct if e.get("done") else mix(cf, ct, 0.5))
+            cv.put(x + nw + 4, yy, cut(("open" if e.get("open") else "done") if e.get("done") else e["to"], nw).ljust(nw), ct, True)
             x += 2 * nw + 6
             if per == 2:
                 x, yy = 4, yy + 1
@@ -847,6 +1171,44 @@ class View:
             if age < TYPE_S:
                 shown = shown[:int(len(shown) * age / TYPE_S)] + "▌"
             cv.put(x, yy, shown, TEXT if picked or age < 8 else SUB, picked)
+
+    def draw_keys(self, cv, w, y, now):
+        """The bottom line: what the keys do now. While a message is typed, the message itself."""
+        name, col = self.picked, self.color[self.picked]
+        if self.draft is not None:
+            title, keys = f"to {name}:", [("Enter", "send"), ("Esc", "cancel")]
+        elif self.modal:
+            title, keys = "", [("↑↓", "scroll"), ("Esc", "close")]
+        elif self.confirm:
+            title, keys = f"clear the context of {name}?", [("Enter", "yes, it writes down what is open first"), ("Esc", "no")]
+            if self.status(name) == "working":
+                keys[0] = ("Enter", "yes, it stops its task and writes down where it was")
+        elif self.sel is not None:
+            title, keys = "", [("Enter", "read it"), ("↑↓", "another line"), ("Esc", "back to the agents")]
+        else:
+            title, keys = name, [("d", "git diff"), ("m", "message"), ("c", "clear context")]
+            if self.status(name) == "working":
+                keys.append(("x", "stop it"))
+            if len(self.names) > 1:
+                keys.append((f"←→ 1-{min(9, len(self.names))}", "another agent"))
+            keys += [("↑↓", "read the feed"), ("q", "quit")]
+        cv.put(0, y, " " * w)
+        cv.put(1, y, title, col, True)
+        x = len(title) + 3 if title else 1
+        if self.draft is not None:
+            hint = "   ".join(f"{k} - {what}" for k, what in keys)
+            room = w - x - 2 - (len(hint) + 3 if w > x + len(hint) + 30 else 0)
+            text = clean(self.draft.replace("\n", "⏎"), keep_spaces=True)
+            text = text if len(text) < room else "…" + text[len(text) - room + 2:]
+            cv.put(x, y, text + ("▌" if int(now * 2) % 2 else " "), TEXT)
+            x = w - len(hint) - 1 if w > x + len(hint) + 30 else w
+        for k, what in keys:
+            if x + len(k) + len(what) + 3 >= w:
+                break
+            cv.put(x, y, k, WHITE, True)
+            warn = k == "c" and self.full(name)
+            cv.put(x + len(k), y, f" - {what}", STATUS["blocked"][2] if warn else SUB, warn)
+            x += len(k) + len(what) + 6
 
     def draw_modal(self, cv, w, h):
         ev = self.items
@@ -869,8 +1231,8 @@ class View:
         cf, ct = self.color.get(e["from"], SUB), STATUS["cleared"][2] if e.get("done") else self.color.get(e["to"], SUB)
         cv.box(x0, y0, mw, mh, cf)
         cv.put(x0 + 2, y0 + 1, e["from"], cf, True)
-        cv.put(x0 + 3 + len(e["from"]), y0 + 1, " ✓" if e.get("done") else "━▶", ct if e.get("done") else mix(cf, ct, 0.5))
-        cv.put(x0 + 6 + len(e["from"]), y0 + 1, "done" if e.get("done") else e["to"], ct, True)
+        cv.put(x0 + 3 + len(e["from"]), y0 + 1, " ◌" if e.get("open") else " ✓" if e.get("done") else "━▶", ct if e.get("done") else mix(cf, ct, 0.5))
+        cv.put(x0 + 6 + len(e["from"]), y0 + 1, ("still open, " + ("compacted" if e["open"] == "compacted" else "cleared by you") if e.get("open") else "done") if e.get("done") else e["to"], ct, True)
         stamp = datetime.fromtimestamp(e["ts"]).strftime("%d.%m %H:%M:%S")
         cv.put(x0 + mw - 2 - len(stamp), y0 + 1, stamp, DIM)
         for r, line in enumerate(lines[self.mscroll:self.mscroll + room]):
@@ -881,20 +1243,27 @@ class View:
 
 # ── terminal ──────────────────────────────────────────────────────────────────────────────────────────
 
-KEYS = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b[\[O]([AB])|(.)", re.S)
+PASTE, PASTED = "\x1b[200~", "\x1b[201~"  # a paste comes between them, with newlines that are not the key Enter
+KEYS = re.compile(r"\x1b\[200~(.*?)\x1b\[201~|\x1b([\x7f\b])|\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b[\[O]([ABCDZ])|\x1b\[[\d;:?]*[A-Za-z~]|(.)", re.S)
+CUT_KEY = re.compile(r"\x1b\[200~(?:(?!\x1b\[201~).)*$|\x1b\[[<\d;:?]*$", re.S)  # the rest of it comes with the next read
+ARROWS = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "Z": "BACKTAB"}
 
 
 def keys(data):
     """Pressed keys; a left click is (column, line), the wheel works as the arrows."""
     out = []
-    for button, x, y, act, arrow, char in KEYS.findall(data):
-        if arrow:
-            out.append("UP" if arrow == "A" else "DOWN")
+    for paste, word, button, x, y, act, arrow, char in KEYS.findall(data):
+        if paste:
+            out.append(PASTE + paste)
+        elif word:  # Option+Backspace: the same as Ctrl+W
+            out.append("\x17")
+        elif arrow:
+            out.append(ARROWS[arrow])
         elif button in ("64", "65"):
             out.append("UP" if button == "64" else "DOWN")
         elif button:
             out += [(int(x) - 1, int(y) - 1)] if button == "0" and act == "M" else []
-        else:
+        elif char:  # the other keys, such as Page Up, are not used
             out.append(char)
     return out
 
@@ -906,8 +1275,8 @@ def view(team):
     fd = sys.stdin.fileno() if sys.stdin.isatty() else None
     old = termios.tcgetattr(fd) if fd is not None else None
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
-    size, running = None, True
+    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h")
+    size, running, rest, decode = None, True, "", codecs.getincrementaldecoder("utf-8")("ignore").decode
     try:
         if fd is not None:
             tty.setcbreak(fd)
@@ -921,14 +1290,16 @@ def view(team):
             if fd is None:
                 time.sleep(1 / FPS)
             elif select.select([fd], [], [], 1 / FPS)[0]:
-                for k in keys(os.read(fd, 1024).decode("utf-8", "ignore")):
+                data = rest + decode(os.read(fd, 1024))
+                rest = (CUT_KEY.search(data) or [""])[0]
+                for k in keys(data[:len(data) - len(rest)]):
                     running = v.key(k) and running
     except KeyboardInterrupt:
         pass
     finally:
         if old is not None:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
-        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l")
+        sys.stdout.write("\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
 
 
@@ -998,6 +1369,8 @@ def selftest():
             assert v.render(80, 40, now + 6)
         assert keys("\x1b[Ab\x1b[B\r") == ["UP", "b", "DOWN", "\r"]
         assert keys("\x1b[<0;5;7M\x1b[<0;5;7m\x1b[<65;1;1M\x1b") == [(4, 6), "DOWN", "\x1b"]
+        assert keys("\x1b[C\x1b[D\x1b[Z\x1b[5~\x1b[1;5A2") == ["RIGHT", "LEFT", "BACKTAB", "2"]
+        assert CUT_KEY.search("a\x1b[<0;5")[0] == "\x1b[<0;5" and not CUT_KEY.search("\x1b") and not CUT_KEY.search("\x1b[A")
         # why an agent is quiet: waits for an answer, nobody is on it, or its task is done and the session cleared
         def ask(a, b, text="which one?", prefix=", reply needed"):
             log_hook(a, {"tool_input": {"command": f"herdr agent prompt {b} '[from {a}{prefix}] {text}'"}})
@@ -1030,6 +1403,16 @@ def selftest():
         ask("t-a", "t-b", "the first", "")
         ask("t-b", "t-a", "here it is", "")
         assert set(v.waits()) == {"t-lead"}
+        # cleared by the user with its work open: it still waits for the answer
+        ask("t-b", "t-a")
+        journal = {"ts": time.time() + 0.1, "agent": "t-b", "session": "s-2", "branch": "", "text": "which one?", "open": "cleared"}
+        assert "t-b" in v.waits()
+        v.journal.events.append({**journal, "from": "t-b", "to": "journal", "done": True})
+        assert "t-b" in v.waits()
+        v.items = v.merged()
+        assert re.search(r"t-b +◌ open +which one\?", frame(later))
+        v.journal.events.pop()
+        ask("t-a", "t-b", "that one", "")
         with open(os.path.join(TEAMS, "t", "journal.jsonl"), "a") as f:
             f.write(json.dumps({"ts": time.time() + 0.1, "agent": "t-b", "session": "s-1", "branch": "main@1",
                                 "text": "built the thing\nmore"}) + "\n")
@@ -1041,14 +1424,121 @@ def selftest():
         assert states(later) == ["stuck", "done", "cleared"], states(later)
         assert "cleared ✓" in shown and "built the thing" in shown and "Σ3.4M" in shown
         assert v.items[-1]["done"] and v.sel == 0
-        x, y, *_ = v.boxes["t-b"]
-        v.key((x + 1, y + 1))  # a click on the agent opens its latest task
+        v.key((3, v.rows[-1][0]))  # a click on a line of the feed opens that line: here the finished task
         assert v.modal and "session s-1" in frame(later) and "⎇ main@1" in frame(later)
         v.key((0, 0))
         assert not v.modal
-        v.key((3, v.rows[0][0]))  # a click on a line of the feed opens that line
-        assert v.modal and v.sel == v.rows[0][2]
-        v.key("\x1b")
+        # a click on an agent asks Herdr for the window with the diff of the folder it works in
+        repo, calls, said = os.path.join(tmp, "repo"), [], {"out": '{"result":{"type":"ok"}}', "code": 0}
+        subprocess.run(f"git init -q -b main {repo} && git -C {repo} -c user.name=t -c user.email=t commit -qm i --allow-empty",
+                       shell=True, check=True)
+        real_run = subprocess.run
+        subprocess.run = lambda args, **kw: (calls.append(args) or subprocess.CompletedProcess(args, said["code"], said["out"], "")
+                                             if args[0] == HERDR else real_run(args, **kw))
+
+        def click(name):
+            x, y, *_ = v.boxes[name]
+            v.key((x + 1, y + 1))
+            v.busy.join()
+            return v.notice[0]
+        try:
+            v.projects, v.agents.status["t-b"] = {"t-a": repo, "t-b": tmp}, {"cwd": repo}
+            assert click("t-a") == click("t-b") == "" and not v.modal
+            assert [c[c.index("--cwd") + 1] for c in calls] == [repo, repo] and calls[0][1:4] == ["plugin", "pane", "open"]
+            assert "PATH=" + os.environ["PATH"] in calls[0]
+            assert click("t-lead") == "t-lead: the folder of this agent is not known" and len(calls) == 2
+            # the same with the keys: a number picks an agent, again or d opens the diff; ←→ pick too; ↑↓ go back to the feed
+            for pressed, opened in (("3", 2), ("3", 3), (["\t", "RIGHT", "в"], 4), (["LEFT", "LEFT", "\r"], 5), ("9", 5)):
+                for k in pressed:
+                    v.key(k)
+                    v.busy.join()
+                assert len(calls) == opened, (pressed, len(calls))
+            assert [c[c.index("--cwd") + 1] for c in calls[2:]] == [repo] * 3 and v.picked == "t-b" and v.sel is None
+            assert "┏━ 3 ━" in frame(time.time()) and "╭─ 2 ─" in frame(time.time())
+            v.key("UP")  # a line of the feed: Enter reads it, the agent stays picked for d
+            v.key("\r")
+            assert v.modal and v.picked == "t-b" and v.sel == len(v.items) - 1 and len(calls) == 5
+            v.key("\x1b")
+            v.key("\x1b")
+            assert v.sel is None and v.picked == "t-b"
+            fresh = View("t", poll_agents=False)  # the first agent is picked from the start
+            fresh.projects = {"t-lead": repo}
+            assert "┏━ 1 ━" in re.sub(r"\x1b\[[^a-zA-Z]*[a-zA-Z]", "", fresh.render(120, 40, time.time()))
+            fresh.key("d")
+            fresh.busy.join()
+            assert len(calls) == 6 and "HERDR_TEAM_AGENT=t-lead" in calls[-1]
+            # a message to the picked agent, typed in the bottom line; a paste keeps its newlines and does not send it
+            def bottom():
+                return re.split(r"\x1b\[40;1H", v.render(120, 40, time.time()))[1]
+
+            def line():
+                return re.sub(r"\x1b\[[^a-zA-Z]*[a-zA-Z]", "", bottom()).strip()
+            said.update(out='{"result":{"type":"ok"}}', code=0)
+            v.agents.by_name = {"t-lead": {"agent_status": "idle"}, "t-b": {"agent_status": "done"}}
+            assert line() == "t-b  d - git diff   m - message   c - clear context   ←→ 1-3 - another agent   ↑↓ - read the feed   q - quit"
+            del calls[:]
+            for k in keys("ьпоправь q3 dd\x1b\x7f\x7f\x1b[200~\rотступ\x1b[201~"):
+                v.key(k)
+            assert v.draft == "поправь q3\nотступ" and line().startswith("to t-b:  поправь q3⏎отступ"), v.draft
+            assert "Enter - send   Esc - cancel" in line() and not calls
+            v.key((3, 3))
+            v.key("\r")
+            v.busy.join()
+            assert calls == [[HERDR, "agent", "prompt", "t-b", "поправь q3\nотступ"]] and v.notice[0] == "sent to t-b"
+            for k in "m-v\x1bm\r":  # Esc drops it, an empty one is not sent
+                v.key(k)
+            assert len(calls) == 1 and v.draft is None
+            said.update(out='{"error":{"code":"agent_blocked","message":"blocked"}}', code=1)
+            for k in "m-v\r":
+                v.key(k)
+            v.busy.join()
+            assert calls[1][-1] == " -v" and "waiting for your decision" in v.notice[0] and v.draft == "-v"  # not lost
+            v.key("\x1b")
+            # x stops it, if it is working
+            said.update(out="", code=0)
+            v.key("x")
+            assert v.notice[0] == "t-b is not working now" and len(calls) == 2
+            v.agents.by_name["t-b"]["agent_status"] = "working"
+            assert "x - stop it" in line()
+            v.key("ч")
+            v.busy.join()
+            assert calls[2:] == [[HERDR, "agent", "send-keys", "t-b", "esc"]] and v.notice[0].startswith("t-b is stopped")
+            v.agents.by_name["t-b"]["agent_status"] = "done"
+            # c clears its context, after a question; not when it is clean already
+            v.key("c")
+            assert "clean already" in v.notice[0] and not v.confirm
+            v.agents.sessions = {}
+            script = os.path.join(tmp, "herdr team")
+            with open(script, "w") as f:
+                f.write(f"#!/bin/sh\necho \"$*\" >> '{tmp}/asked'\n[ $3 = t-b ] || {{ echo 'it is not running' >&2; exit 1; }}\n")
+            os.chmod(script, 0o755)
+            for n in ("t-b", "t-lead"):
+                with open(os.path.join(TEAMS, "t", n + ".settings.json"), "w") as f:
+                    json.dump({"hooks": {"Stop": [{"hooks": [{"command": f"'{script}' --hook-stop 't' '{n}'"}]}]}}, f)
+            v.key("с")
+            assert line() == "clear the context of t-b?  Enter - yes, it writes down what is open first   Esc - no"
+            v.key("\x1b")
+            assert not v.confirm and not os.path.exists(os.path.join(tmp, "asked"))
+            for k in "c\r":
+                v.key(k)
+            v.busy.join()
+            assert v.notice[0].startswith("t-b writes down what is open")
+            for k in "1c\r":
+                v.key(k)
+            v.busy.join()
+            assert v.notice[0] == "t-lead: it is not running"
+            with open(os.path.join(tmp, "asked")) as f:
+                assert f.read() == "--clear t t-b\n--clear t t-lead\n"
+            v.agents.status["t-lead"] = {"ctx": 80}
+            assert "⚠ clear context" in frame(time.time()) and "\x1b[0;1;38;2;249;226;175m - clear context" in bottom()
+            for k in "2c":
+                v.key(k)
+            assert v.notice[0] == "t-a is not running" and not v.confirm
+            v.agents.by_name = {}
+            said.update(out='{"error":{"code":"plugin_not_found"}}', code=1)
+            assert "run ./install.sh" in click("t-a") and "run ./install.sh" in frame(time.time())
+        finally:
+            subprocess.run = real_run
         for size in ((164, 56), (40, 14), (20, 9)):
             assert v.render(*size, later)
         assert [ago(t) for t in (5, 600, 3700, 90000)] == ["just now", "10m", "1h 1m", "1d"] and session_state("nobody") == {}
@@ -1064,6 +1554,32 @@ def selftest():
         assert meter.today(["s-1", "gone"]) == meter.today(["s-1"]) == 2014
         del os.environ["CLAUDE_CONFIG_DIR"]
         assert [short(n) for n in (12, 2014, 999600, 3400000)] == ["12", "2k", "1.0M", "3.4M"]
+        # how much an agent has changed: new and staged files count too; the index is not touched, the agent may be committing
+        def sh(cwd, script):
+            real_run(["sh", "-ec", "git() { command git -c user.name=t -c user.email=t \"$@\"; }\n" + script], cwd=cwd, check=True)
+
+        def seen(cwd):
+            c = changes(cwd)
+            return [c[k] for k in ("files", "added", "deleted", "committed")]
+        assert changes(tmp) is None and changes("") is None and seen(repo) == [0, 0, 0, False]
+        sh(repo, "printf '1\\n2\\n' > a; echo x > gone; git add .; git commit -qm a; echo 3 >> a; rm gone; mkdir -p d; printf 'n\\no' > d/new")
+        assert seen(repo) == [3, 3, 1, False]
+        index = os.path.join(repo, ".git", "index")
+        os.utime(os.path.join(repo, "a"), (1, 1))
+        before = os.stat(index).st_mtime_ns
+        assert seen(os.path.join(repo, "d")) == [3, 3, 1, False] and os.stat(index).st_mtime_ns == before
+        sh(repo, "git worktree add -q ../tree -b other; echo 4 > ../tree/a; echo y > ../tree/own; git switch -qc feature; git add .; git commit -qm b")
+        assert seen(repo) == [3, 3, 1, True]  # all in the commits of the branch
+        tree = os.path.join(tmp, "tree")
+        both = {"t-a": changes(repo), "t-b": changes(tree), "t-lead": changes(repo)}
+        assert overlaps(both) == {"t-a": ["t-b"], "t-b": ["t-a", "t-lead"], "t-lead": ["t-b"]}  # a in both; one folder: no
+        v.agents.by_name, v.agents.changes, v.agents.overlaps = {n: {} for n in v.names}, both, {"t-b": ["t-a"]}
+        shown = frame(time.time())
+        assert "3 files +3 −1 committed" in shown and "⚠ 2 files +2 −2 also t-a" in shown, shown
+        sh(tree, "git checkout -q a; git commit -qam c --allow-empty")
+        assert overlaps({"t-a": changes(repo), "t-b": changes(tree)}) == {}
+        v.agents.changes["t-a"] = {**both["t-a"], "files": 0}
+        assert "no changes" in frame(time.time())
         # another team: team.tsv order wins, a message across teams lands in both logs and shows as a team node
         os.makedirs(os.path.join(TEAMS, "u"))
         for n in ("u-web", "u-boss"):
@@ -1118,6 +1634,24 @@ def selftest():
         assert len(reports) == 2 and reports[1][-1] == "ctx=◑ 50%" and reports[1][-3] == "branch=", reports
         with open(status_path("w9:p9")) as f:
             assert json.load(f)["ctx"] == 50
+        # with the name of the agent: who it is and what its session has used, counted on from where the last call stopped
+        os.environ.update(HERDR_PANE_ID="w9:p9", CLAUDE_CONFIG_DIR=tmp)
+        subprocess.run = lambda args, **kw: real_run(["true"] if args[0] == HERDR else args, **kw)
+        try:
+            for name, more in (("t-lead", None), ("t-a", ("m0", 100007)), ("t-a", ("m3", 1000000))):
+                if more:
+                    with open(os.path.join(tmp, "projects", "p", "s-1.jsonl"), "a") as f:
+                        f.write(json.dumps({"message": {"id": more[0], "usage": {"output_tokens": more[1]}}}) + "\n")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    statusline({"session_id": "s-1", "workspace": {"current_dir": tmp}, "model": {"display_name": "Opus"}}, "t", name)
+                calls.append(out.getvalue().strip())
+        finally:
+            subprocess.run = real_run
+            del os.environ["HERDR_PANE_ID"], os.environ["CLAUDE_CONFIG_DIR"]
+        # s-1 has 1006 + 1008 + 1010 tokens in three answers; the next line belongs to the last of them and replaces it
+        assert calls[-3:] == ["t-lead, lead of t · Σ3k this session · Opus", "t-a, team t · Σ102k this session · Opus",
+                              "t-a, team t · Σ1.1M this session · Opus"], calls[-3:]
         with open(WINDOWS, "w") as f:
             json.dump({"claude-opus-5-5[1m]": 1000000}, f)
         assert window_of("claude-opus-5-5") == 1000000 and window_of("claude-haiku-5-5") is None
@@ -1131,7 +1665,7 @@ def main(argv):
         return selftest()
     if argv[:1] == ["statusline"]:
         try:
-            return statusline(json.load(sys.stdin))
+            return statusline(json.load(sys.stdin), *argv[1:3])
         except ValueError:
             return None
     if argv[:1] == ["log"] and len(argv) == 2:
