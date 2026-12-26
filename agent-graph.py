@@ -672,8 +672,8 @@ class View:
             self.type(k)
             return True
         asked, self.confirm = self.confirm, False
-        if asked and k in ("\r", "\n", "\x1b"):
-            if k != "\x1b":
+        if asked:  # any other key or a click only closes the question
+            if k in ("\r", "\n"):
                 self.clear(self.picked)
             return True
         if isinstance(k, tuple):
@@ -1000,6 +1000,8 @@ class View:
         self.draw_keys(cv, w, h - 1, now)
         if self.modal:
             self.draw_modal(cv, w, h)
+        elif self.confirm:
+            self.draw_confirm(cv, w, h)
         return cv.frame()
 
     def draw_header(self, cv, w, now):
@@ -1180,9 +1182,7 @@ class View:
         elif self.modal:
             title, keys = "", [("↑↓", "scroll"), ("Esc", "close")]
         elif self.confirm:
-            title, keys = f"clear the context of {name}?", [("Enter", "yes, it writes down what is open first"), ("Esc", "no")]
-            if self.status(name) == "working":
-                keys[0] = ("Enter", "yes, it stops its task and writes down where it was")
+            title, keys = "", [("Enter", "clear"), ("Esc", "cancel")]
         elif self.sel is not None:
             title, keys = "", [("Enter", "read it"), ("↑↓", "another line"), ("Esc", "back to the agents")]
         else:
@@ -1209,6 +1209,22 @@ class View:
             warn = k == "c" and self.full(name)
             cv.put(x + len(k), y, f" - {what}", STATUS["blocked"][2] if warn else SUB, warn)
             x += len(k) + len(what) + 6
+
+    def draw_confirm(self, cv, w, h):
+        """The question before a clearing, over the graph."""
+        name, col = self.picked, STATUS["blocked"][2]
+        mw = max(20, min(w - 4, 60))
+        text = f"{name} will forget this conversation. First it writes down in the journal what is not finished."
+        if self.status(name) == "working":
+            text = f"{name} is working now: it will stop its task. " + text
+        lines = textwrap.wrap(text, mw - 6)
+        mh = len(lines) + 6
+        x, y = (w - mw) // 2, max(0, (h - mh) // 2)
+        cv.box(x, y, mw, mh, col, heavy=True)
+        cv.put(x + 3, y + 1, cut(f"⚠ Clear the context of {name}?", mw - 6), col, True)
+        for r, line in enumerate(lines):
+            cv.put(x + 3, y + 3 + r, line, TEXT)
+        cv.put(x + 3, y + mh - 2, cut("Enter - clear   Esc - cancel", mw - 6), WHITE, True)
 
     def draw_modal(self, cv, w, h):
         ev = self.items
@@ -1516,9 +1532,19 @@ def selftest():
                 with open(os.path.join(TEAMS, "t", n + ".settings.json"), "w") as f:
                     json.dump({"hooks": {"Stop": [{"hooks": [{"command": f"'{script}' --hook-stop 't' '{n}'"}]}]}}, f)
             v.key("с")
-            assert line() == "clear the context of t-b?  Enter - yes, it writes down what is open first   Esc - no"
+            assert line() == "Enter - clear   Esc - cancel" and "⚠ Clear the context of t-b?" in frame(time.time())
+            assert "is working now" not in frame(time.time())
+            v.agents.by_name["t-b"]["agent_status"] = "working"
+            assert "t-b is working now: it will stop its task" in frame(time.time())
+            v.agents.by_name["t-b"]["agent_status"] = "done"
+            for size in ((164, 56), (40, 14), (20, 9)):
+                assert v.render(*size, time.time())
+            for no in ("\x1b", "d", (3, 3)):  # anything but Enter: no
+                v.key(no)
+                assert not v.confirm and v.picked == "t-b" and len(calls) == 3
+                v.key("c")
             v.key("\x1b")
-            assert not v.confirm and not os.path.exists(os.path.join(tmp, "asked"))
+            assert "Clear the context" not in frame(time.time()) and not os.path.exists(os.path.join(tmp, "asked"))
             for k in "c\r":
                 v.key(k)
             v.busy.join()
