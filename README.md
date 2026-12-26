@@ -6,7 +6,7 @@ You can have several teams. The first member in a team file is its lead: only th
 
 When a member finishes a task, it writes a summary to the team journal and its session is cleared, so old context does not eat your limits. You report a bug to the lead: it finds the task in the journal and hands the fix to the agent who did it.
 
-The team graph, to the right of the lead, shows who waits for whom, inside the team and with other teams, and how much each agent has changed. A click on an agent opens its git diff in a window over the graph, with the agent's own explanations next to the code. In the herdr sidebar, under each agent, you can see whom it messaged, who messaged it and which subagents it is running right now. Roughly like this:
+The team graph, to the right of the lead, shows who waits for whom, inside the team and with other teams, and how much each agent has changed. Click an agent and press `d`: its git diff opens in a window over the graph, with the agent's own explanations next to the code. In the herdr sidebar, under each agent, you can see whom it messaged, who messaged it and which subagents it is running right now. Roughly like this:
 
 ```
 ● app · web · web
@@ -243,8 +243,8 @@ In this example, `api` has finished its task and its session is cleared, `web` w
 | `not running` | dashed | no such agent in herdr |
 
 - An arrow goes from the agent that waits to the one it waits for, with the time on it. It turns from blue to red over 15 minutes, or at once if the agent is stuck. Two agents that wait for each other have an arrow at both ends.
-- One agent is always picked (thick frame), at first the lead. `←→`, `Tab` or the agent's number pick another. The bottom line shows what the keys do for it; they work while the graph's pane is focused, in a Russian layout too:
-  - `d`, `Enter`, its number once more, or a click on any agent: its [git diff](#git-diff-of-an-agent);
+- One agent is always picked (thick frame), at first the lead. `←→`, `Tab`, the agent's number or a click pick another. The bottom line shows what the keys do for it; they work while the graph's pane is focused, in a Russian layout too:
+  - `d`, `Enter` or its number once more: its [git diff](#git-diff-of-an-agent);
   - `m`: write to it without leaving the graph. Type the message in the bottom line, `Enter` sends it, `Esc` drops it. The agent gets it as a message from you; a busy one reads it after its current step;
   - `c`: [clear its context](#journal-and-clean-sessions), after a warning window over the graph: `Enter` clears, any other key or a click cancels. At 75% the node starts to blink `⚠ clear context`: Claude Code compacts a 200k context at about 83%;
   - `x`: stop an agent that is working, like `Esc` in its own pane. Its context stays, so you can go on with `m`.

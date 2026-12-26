@@ -2,7 +2,7 @@
 """Live, animated graph of one Herdr agent team: who sends what to whom, inside the team and to other teams.
 
   agent-graph.py [--team NAME]       view. Keys for the picked agent, at first the lead: d git diff, m write to it, c clear
-                                     its context, x stop it; ←→, Tab or its number pick another. A click on an agent: its git diff.
+                                     its context, x stop it; ←→, Tab, its number or a click pick another.
                                      The bottom line shows what the keys do now
   agent-graph.py open [--team NAME]  split the calling pane to the right and start the view there
   agent-graph.py log SENDER          hook side: Claude Code PreToolUse JSON on stdin -> team message log
@@ -686,14 +686,13 @@ class View:
         return (self.agents.by_name.get(name) or {}).get("agent_status")
 
     def click(self, x, y):
-        """On an agent: its git diff, in a window over the graph. On another team: its latest message. On a line of the
-        feed: that line."""
+        """On an agent: picks it. On another team: its latest message. On a line of the feed: that line."""
         if self.modal:
             self.modal = False
             return
         node = next((n for n, (bx, by, bw, bh) in self.boxes.items() if bx <= x < bx + bw and by <= y < by + bh), None)
         if node in self.names:
-            self.show_changes(node)
+            self.picked, self.sel = node, None
             return
         if node:
             hit = next((i for i in range(len(self.items) - 1, -1, -1)
@@ -1346,7 +1345,7 @@ def selftest():
         assert v.modal and "session s-1" in frame(later) and "⎇ main@1" in frame(later)
         v.key((0, 0))
         assert not v.modal
-        # a click on an agent asks Herdr for the window with the diff of the folder it works in
+        # a click on an agent only picks it, then d asks Herdr for the window with the diff of the folder it works in
         repo, calls, said = os.path.join(tmp, "repo"), [], {"out": '{"result":{"type":"ok"}}', "code": 0}
         subprocess.run(f"git init -q -b main {repo} && git -C {repo} -c user.name=t -c user.email=t commit -qm i --allow-empty",
                        shell=True, check=True)
@@ -1354,17 +1353,19 @@ def selftest():
         subprocess.run = lambda args, **kw: (calls.append(args) or subprocess.CompletedProcess(args, said["code"], said["out"], "")
                                              if args[0] == HERDR else real_run(args, **kw))
 
-        def click(name):
-            x, y, *_ = v.boxes[name]
+        def click_d(name):
+            (x, y, *_), before = v.boxes[name], (len(calls), v.busy)
             v.key((x + 1, y + 1))
+            assert v.picked == name and v.sel is None and not v.modal and (len(calls), v.busy) == before
+            v.key("d")
             v.busy.join()
             return v.notice[0]
         try:
             v.projects, v.agents.status["t-b"] = {"t-a": repo, "t-b": tmp}, {"cwd": repo}
-            assert click("t-a") == click("t-b") == "" and not v.modal
+            assert click_d("t-a") == click_d("t-b") == "" and not v.modal
             assert [c[c.index("--cwd") + 1] for c in calls] == [repo, repo] and calls[0][1:4] == ["plugin", "pane", "open"]
             assert "PATH=" + os.environ["PATH"] in calls[0]
-            assert click("t-lead") == "t-lead: the folder of this agent is not known" and len(calls) == 2
+            assert click_d("t-lead") == "t-lead: the folder of this agent is not known" and len(calls) == 2
             # the same with the keys: a number picks an agent, again or d opens the diff; ←→ pick too; ↑↓ go back to the feed
             for pressed, opened in (("3", 2), ("3", 3), (["\t", "RIGHT", "в"], 4), (["LEFT", "LEFT", "\r"], 5), ("9", 5)):
                 for k in pressed:
@@ -1464,7 +1465,7 @@ def selftest():
             assert v.notice[0] == "t-a is not running" and not v.confirm
             v.agents.by_name = {}
             said.update(out='{"error":{"code":"plugin_not_found"}}', code=1)
-            assert "run ./install.sh" in click("t-a") and "run ./install.sh" in frame(time.time())
+            assert "run ./install.sh" in click_d("t-a") and "run ./install.sh" in frame(time.time())
         finally:
             subprocess.run = real_run
         for size in ((164, 56), (40, 14), (20, 9)):
