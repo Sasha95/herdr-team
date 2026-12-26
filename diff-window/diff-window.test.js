@@ -18,8 +18,9 @@ function setup() {
   const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t", ...args], { cwd: repo, encoding: "utf8" });
   git("init", "-q", "-b", "main");
   const hunk = (body = "sleep 20") => {
-    const text = `#!/bin/sh\necho "args: $*"\necho "size: $(stty size)"\necho "daemon off: $HUNK_MCP_DISABLE"\n${body}\n`;
+    const text = `#!/bin/sh\n[ "$1" = warm ] && exit\necho "args: $*"\necho "size: $(stty size)"\necho "daemon off: $HUNK_MCP_DISABLE"\n${body}\n`;
     fs.writeFileSync(path.join(bin, "hunk"), text, { mode: 0o755 });
+    execFileSync(path.join(bin, "hunk"), ["warm"]); // macOS checks a new script on its first start: later than the keys come
   };
   const run = (input, { cwd = repo, config = "", env = {} } = {}) => {
     fs.mkdirSync(path.join(dir, "herdr"), { recursive: true });
