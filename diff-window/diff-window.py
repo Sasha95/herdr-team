@@ -2,7 +2,7 @@
 """The changes of one agent in a Herdr popup: Hunk, plus what it lacks as a window: a ✕ in the corner and Esc to close,
 and a bottom row that switches between the uncommitted changes and the commits of the branch.
 
-Herdr runs it in the agent's folder (herdr-plugin.toml), the team graph asks for it on a click on the agent.
+Herdr runs it in the agent's folder (herdr-plugin.toml), the team graph asks for it on the key d.
 Hunk gets the theme that is set in Herdr, Herdr's own background, and notes for the changes: what the agent wrote about
 them in the team journal (HERDR_TEAM_JOURNAL, HERDR_TEAM_AGENT).
 HERDR_TEAM_DIFF is a shell command to run instead of Hunk; its $1 is what to compare with, e.g. HEAD.

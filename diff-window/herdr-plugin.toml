@@ -1,4 +1,4 @@
-# The window with an agent's changes: the team graph opens it on a click on the agent. install.sh links it to Herdr.
+# The window with an agent's changes: the team graph opens it on the key d. install.sh links it to Herdr.
 id = "herdr-team"
 name = "herdr-team"
 version = "0.1.0"
