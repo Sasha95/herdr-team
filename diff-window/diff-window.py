@@ -3,8 +3,9 @@
 and a bottom row that switches between the uncommitted changes and the commits of the branch.
 
 Herdr runs it in the agent's folder (herdr-plugin.toml), the team graph asks for it on the key d.
-Hunk gets the theme that is set in Herdr, Herdr's own background, and notes for the changes: what the agent wrote about
-them in the team journal (HERDR_TEAM_JOURNAL, HERDR_TEAM_AGENT).
+Hunk gets the theme that is set in Herdr with Herdr's own background (its own look if none is set), and notes for the
+changes: what the agent wrote about them in the team journal (HERDR_TEAM_JOURNAL, HERDR_TEAM_AGENT).
+Hunk opens at the place where the window was closed (remember-place.mjs).
 HERDR_TEAM_DIFF is a shell command to run instead of Hunk; its $1 is what to compare with, e.g. HEAD.
 """
 import fcntl
@@ -56,7 +57,7 @@ def light_terminal():
 
 @lru_cache
 def theme():
-    """Hunk's name of the theme that is set in Herdr."""
+    """Hunk's name of the theme that is set in Herdr, None if none is set: Hunk then looks as it does in a pane."""
     home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     try:
         with open(os.environ.get("HERDR_CONFIG_PATH") or os.path.join(home, "herdr", "config.toml"), encoding="utf-8") as f:
@@ -64,6 +65,8 @@ def theme():
     except OSError:
         table = None
     conf = dict(re.findall(r"""^\s*(\w+)\s*=\s*["']?([^"'#\n]*?)["']?\s*(?:#.*)?$""", table[1], re.M)) if table else {}
+    if not conf:
+        return None
 
     def known(name):
         name = re.sub("[ _]", "-", (name or "").lower())
@@ -170,7 +173,9 @@ def viewer(tmp, against):
         return None
     options = subprocess.run([hunk, "diff", "--help"], capture_output=True, encoding="utf-8", errors="replace").stdout
     no_watch = ["--no-watch"] * ("--no-watch" in options)  # Hunk 0.23 has no such option and does not watch by itself
-    argv = [hunk, "diff", *([against] if against else []), *no_watch, "--sidebar", "--theme", theme(), "--transparent-bg"]
+    look = ["--theme", theme(), "--transparent-bg"] if theme() else []
+    place = ["--extension", os.path.join(os.path.dirname(os.path.realpath(__file__)), "remember-place.mjs")]
+    argv = [hunk, "diff", *([against] if against else []), *no_watch, "--sidebar", *look, *place * ("--extension " in options)]
     about = notes(against) if against else None
     if about:
         with open(os.path.join(tmp, "notes.json"), "w", encoding="utf-8") as f:

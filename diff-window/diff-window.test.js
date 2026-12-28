@@ -70,7 +70,9 @@ test("Hunk with the changes and Herdr's theme; Esc and a click on the ✕ close 
   assert.doesNotMatch(run("\x1b", { env: { HUNK_HELP: "an older Hunk" } }), /--no-watch/);
   assert.match(seen, /size: 29 96\r/); // the ✕ has the other 4 columns, the switch the last row
   assert.match(seen, /daemon off: 1\r/);
-  assert.match(run("\x1b[<0;99;1M"), /^closed[^]*--theme catppuccin-mocha/);
+  const plain = run("\x1b[<0;99;1M"); // no theme in Herdr's config: Hunk's own look
+  assert.match(plain, /^closed[^]*args: diff HEAD --no-watch --sidebar\r/);
+  assert.match(run("\x1b", { env: { HUNK_HELP: "--extension <path>" } }), /--sidebar --extension \S+\/remember-place\.mjs\r/);
 
   // everything is committed: on a branch its commits, on the main branch nothing
   git("switch", "-qc", "feature");
@@ -154,6 +156,24 @@ test("what the agent wrote in the journal stands next to its changes", () => {
   assert.deepStrictEqual(notes().map((f) => f.length), [1, 1, 2, 1]);
   log([]);
   notes();
+});
+
+test("the window opens again at the file and hunk where it was closed", async () => {
+  process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "diff-window-"));
+  const { default: extension } = await import("./remember-place.mjs");
+  const files = ["a", "b"].map((name) => ({ id: `id-${name}`, path: name }));
+  // Opens the window with these files, then goes to `next`. Returns what the extension selected.
+  const open = (shown, next) => {
+    const on = {}, selected = [];
+    extension({ on: (event, handler) => (on[event] = handler) });
+    on.hunk_viewed({ file: shown[0], hunkIndex: 0 }); // Hunk starts at the top
+    on.changeset_loaded({ changeset: { files: shown } }, { navigation: { selectHunk: (...to) => selected.push(to) } });
+    if (next) on.hunk_viewed(next);
+    return selected;
+  };
+  assert.deepStrictEqual(open(files, { file: files[1], hunkIndex: 2 }), []);
+  assert.deepStrictEqual(open(files), [["id-b", 2]]);
+  assert.deepStrictEqual(open([files[0]]), []); // the file is not in the diff any more
 });
 
 test("other keys and clicks go to the viewer, which may be another one", () => {
