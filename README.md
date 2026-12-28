@@ -262,7 +262,8 @@ The window opens over the graph and shows the diff in Hunk: the files on the lef
 
 - It shows the folder the agent works in. There are two views, and the bottom row says which one is open: what is not committed yet, and what the branch has added to the main one up to its last commit, that is what a pull request will contain. `Ctrl+T` or a click on the bottom row switches between them. The window opens with the uncommitted changes; if there are none, with the commits of the branch, which Hunk lists at the top.
 - What the agent wrote in the journal about these changes stands next to the code: the lines about files at those files, the rest at the first change.
-- Hunk gets the theme set in herdr (`[theme]` in `config.toml`), light or dark with `auto_switch`, and herdr's background. Your own colors from `[theme.custom]` are not passed on.
+- Hunk gets the theme set in herdr (`[theme]` in `config.toml`), light or dark with `auto_switch`, and herdr's background. Without `[theme]` Hunk keeps its own look, the same as in a pane. Your own colors from `[theme.custom]` are not passed on.
+- The window opens at the file and hunk where you closed it, separately for each folder and view. This needs a version of Hunk that has the `--extension` option; an older one starts at the top.
 - The diff is a snapshot: switch the view or open the window again to see newer changes. Hunk runs without `--watch` and without its background process, so nothing stays in memory after the window is closed.
 
 For any other pane, without a team, bind the same window to a key in `~/.config/herdr/config.toml`:
