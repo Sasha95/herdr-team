@@ -288,6 +288,9 @@ test("the session is cleared only when the turn ended with a recorded task", () 
   const done = bash("d", `${self} --done app api "exports"`);
   const finished = [said("make exports"), bash("a", "npm test"), result("a", "ok"), done, result("d", "Saved"), answer("Done.")];
   assert.ok(cleared("api", finished));
+  // Claude Code also logs each API request, with the turn's tool calls in it: they are not new commands
+  const request = { type: "api-request-blob", message: { content: [{ type: "tool_use", id: "r", name: "REPL", input: { code: "x" } }, { type: "tool_use", id: "p", name: "Poll", input: {} }] } };
+  assert.ok(cleared("api", [...finished.slice(0, 5), request, answer("Done.")]));
   assert.ok(cleared("api", finished, {}, "done")); // finished, the user has not looked yet
   assert.ok(!cleared("api", finished, {}, "working")); // the next message is already being worked on
   assert.ok(!cleared("api", finished, { background_tasks: [{ status: "running" }] }));

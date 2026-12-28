@@ -188,7 +188,7 @@ case $1 in
   sleep "${HERDR_TEAM_CLEAR_DELAY:-2}"
   # finished = --done succeeded and nothing came after it: no other command, no new message
   finished=$(tail -n 400 "$(printf '%s' "$input" | jq -r '.transcript_path // empty')" 2>/dev/null |
-    jq -Rc 'fromjson? | select(.isSidechain != true and .isMeta != true)' |
+    jq -Rc 'fromjson? | select(.isSidechain != true and .isMeta != true and (.type == "user" or .type == "assistant" or .type == "attachment"))' |
     jq -rs --arg cmd "--done $2 $3" '
       def uses: .message.content[]? | objects | select(.type == "tool_use");
       . as $l
