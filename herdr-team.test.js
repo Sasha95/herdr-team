@@ -29,7 +29,12 @@ case "$1 $2" in
     elif [ -f '${home}/busy' ]; then echo '{"result":{"type":"agent_started"}}'
     else touch '${home}/busy'; echo '{"error":{"code":"agent_pane_busy"}}'; fi ;;
   "agent prompt") if [ "$3" = "$(cat '${home}/blocked' 2>/dev/null)" ]; then echo '{"error":{"code":"agent_blocked"}}'; exit 1; fi ;;
-  "notification show") [ ! -f '${home}/old' ] || exit 2 ;;
+  "notification show") # exit status 0 also when nothing is shown
+    if [ -f '${home}/old' ]; then exit 2; fi
+    why=$(cat '${home}/toast' 2>/dev/null || echo shown)
+    [ "$why" = shown ] && shown=true || shown=false
+    [ -f '${home}/always' ] || rm -f '${home}/toast'
+    echo '{"result":{"reason":"'$why'","shown":'$shown'}}' ;;
   "agent get") printf '{"result":{"agent":{"agent_status":"%s"}}}' "$(cat '${home}/status' 2>/dev/null || echo idle)" ;;
 esac
 `,
@@ -39,7 +44,7 @@ esac
     execFileSync("sh", [self, ...args], {
       env: {
         ...process.env, HOME: home, XDG_STATE_HOME: path.join(home, "state"), HERDR_BIN_PATH: fake, TZ: "UTC",
-        CLAUDE_CONFIG_DIR: "", CLAUDE_CODE_SESSION_ID: "", HERDR_TEAM_CLEAR_DELAY: "0", ...extra,
+        CLAUDE_CONFIG_DIR: "", CLAUDE_CODE_SESSION_ID: "", HERDR_TEAM_CLEAR_DELAY: "0", HERDR_TEAM_NOTIFY_DELAY: "0", ...extra,
       },
       cwd,
       input,
@@ -559,7 +564,7 @@ test("a serious problem reaches the user and the lead, and stays open until it i
 
   // the lead's own: nobody else to tell; an older herdr has no notifications
   fs.writeFileSync(path.join(home, "old"), "");
-  assert.match(run("--serious", "app", "web", "Needs a paid plan"), /problem 2 is saved, but Herdr could not show/);
+  assert.match(run("--serious", "app", "web", "Needs a paid plan"), /problem 2 is saved, but Herdr has not shown a notification \(no answer\)/);
   assert.ok(!calls().includes("agent prompt"));
 
   // a new session and a finished task remember it: an agent its own, the lead all of them
@@ -574,6 +579,21 @@ test("a serious problem reaches the user and the lead, and stays open until it i
   assert.strictEqual(run("--solved", "app", "web", "1", "revoked"), "Serious problem 1 is solved.\n");
   assert.strictEqual(run("--solved", "app", "api", "1"), "Serious problem 1 is solved already.\n");
   assert.match(run("--problems", "app"), /^✓ 1 · [^\n]* · api\nThe `key` is in git\nRevoke it\?\nSolved [^\n]* by web: revoked\n\n⚠ 2 · [^\n]* · web\nNeeds a paid plan\n\n$/);
+  // right after another one Herdr shows nothing for a moment: tried again, and never called shown when it was not
+  fs.rmSync(path.join(home, "old"));
+  calls();
+  const toast = (why) => fs.writeFileSync(path.join(home, "toast"), why);
+  const shows = () => calls().match(/^notification show/gm).length;
+  toast("rate_limited");
+  assert.match(run("--serious", "app", "web", "Third"), /problem 3: the user is told/);
+  assert.strictEqual(shows(), 2);
+  fs.writeFileSync(path.join(home, "always"), "");
+  toast("rate_limited");
+  assert.match(run("--serious", "app", "web", "Fourth"), /problem 4 is saved, but Herdr has not shown a notification \(rate_limited\)/);
+  assert.strictEqual(shows(), 3);
+  toast("disabled");
+  assert.match(run("--serious", "app", "web", "Fifth"), /\(disabled\)/);
+  assert.strictEqual(shows(), 1);
   assert.throws(() => run("--serious", "app", "nobody", "x"), /no agent "nobody"/);
   assert.throws(() => run("--serious", "app", "api", " "), /usage/);
 });

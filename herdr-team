@@ -159,9 +159,15 @@ case $1 in
     id=$((id + 1))
   done
   jq -n --argjson id "$id" --arg agent "$3" --arg text "$4" '{id: $id, ts: (now * 1000 | floor / 1000), agent: $agent, text: $text}' > "$root/$2/problems/$id.json" || exit 1
-  if "$herdr" notification show "$2: $3 needs your decision" --body "$(printf '%s\n' "$4" | grep . | head -n 1 | cut -c1-200)" --sound request </dev/null >/dev/null 2>&1
-  then echo "Serious problem $id: the user is told."
-  else echo "Serious problem $id is saved, but Herdr could not show a notification: the user sees it in the team graph."; fi
+  # Herdr exits with 0 also when it has shown nothing: the answer says why. Right after another notification it only has to wait
+  for _ in 1 2 3; do
+    why=$("$herdr" notification show "$2: $3 needs your decision" --body "$(printf '%s\n' "$4" | grep . | head -n 1 | cut -c1-200)" --sound request </dev/null 2>/dev/null |
+      jq -r '.result | if .shown then "shown" else .reason // empty end' 2>/dev/null)
+    [ "$why" = rate_limited ] || break
+    sleep "${HERDR_TEAM_NOTIFY_DELAY:-3}"
+  done
+  if [ "$why" = shown ]; then echo "Serious problem $id: the user is told."
+  else echo "Serious problem $id is saved, but Herdr has not shown a notification (${why:-no answer}): the user sees it in the team graph."; fi
   is_lead "$2" "$3" || send "$2" "$(head -n 1 "$root/$2/team.tsv" | cut -f1)" null "[from $3] Serious problem $id, the user is told already, don't report it again. If you can solve it without them, tell me how; else go on with what doesn't depend on it.
 
 $4"
