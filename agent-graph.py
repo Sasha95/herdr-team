@@ -126,12 +126,21 @@ OPS = {";", "&", "&&", "|", "||", "(", ")", ";;", "|&"}
 VALUED = {"--timeout", "--until"}
 PREFIX = re.compile(r"^\s*\[from [^\]]*\]\s*")
 ASK = re.compile(r"^\s*\[from [^\]]*\breply needed\]")
+HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*['\"\\]?(\w+)['\"]?([^\n]*)\n(.*?)^\t*\1[ \t]*$", re.S | re.M)
+TAKEN = re.compile(r"<<\0(\d+)\0[^\n]*")
+CAT = re.compile(r"\$\(\s*cat\s*<<\0(\d+)\0\s*\)")
 
 
 def prompts(command):
-    """(target, text, needs a reply) of every `herdr agent prompt TARGET TEXT` in a shell command."""
+    """(target, text, needs a reply) of every `herdr agent prompt TARGET TEXT` in a shell command. Agents write long texts
+    as "$(cat <<'EOF' ...)": the heredocs are taken out first, the quotes in them are text and not shell."""
+    docs = []
+
+    def take(m):
+        docs.append(m)
+        return f"<<\0{len(docs) - 1}\0{m[2]}"
     try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
+        lex = shlex.shlex(HEREDOC.sub(take, command), posix=True, punctuation_chars=";&|()")
         lex.whitespace_split = True
         toks = list(lex)
     except ValueError:
@@ -148,7 +157,9 @@ def prompts(command):
             pos.append(toks[j])
             j += 1
         if len(pos) == 2:
-            found.append((pos[0], PREFIX.sub("", pos[1]).strip(), bool(ASK.match(pos[1]))))
+            text = CAT.sub(lambda m: docs[int(m[1])][3].rstrip("\n"), pos[1])
+            text = TAKEN.sub(lambda m: docs[int(m[1])][0], text)  # the message only quotes a heredoc: as it was
+            found.append((pos[0], PREFIX.sub("", text).strip(), bool(ASK.match(text))))
     return found
 
 
@@ -1428,6 +1439,16 @@ def selftest():
     assert prompts("herdr agent wait search-web --until idle; herdr pane run w1:p2 'ls'") == []
     assert prompts("echo 'herdr agent prompt x y'") == []
     assert prompts("herdr agent prompt 'unterminated") == []
+    text = 'The page says "sum of it", but it\'s (maybe) wrong; which one?\n\nEOF is not the end\n$x & `y`'
+    for end, rest in (("'EOF'", ""), ('"EOF"', ""), ("EOF", " "), ("-'EOF'", "")):
+        long = f'cd /x && herdr agent prompt a "$(cat <<{end}{rest}\n[from b, reply needed] {text}\nEOF\n)" && ls'
+        assert prompts(long) == [("a", text, True)], prompts(long)
+    assert prompts("herdr agent prompt a \"[from b] see: $(cat <<'E1'\nit's\nE1\n)\"\nherdr agent prompt c 'two'") == [
+        ("a", "see: it's", False), ("c", "two", False)]
+    # a heredoc that goes elsewhere is no message, and its quotes don't hide the one after it
+    assert prompts("cat > n.md <<'EOF'\nit's herdr agent prompt x y\nEOF\nherdr agent prompt a '[from b] done'") == [("a", "done", False)]
+    assert prompts("cat <<< 'x' && herdr agent prompt a 'b'") == [("a", "b", False)]
+    assert prompts("herdr agent prompt a '[from b] run cat <<EOF > x\nhi\nEOF\nthen ls'") == [("a", "run cat <<EOF > x\nhi\nEOF\nthen ls", False)]
     assert [ctx_icon(p) for p in (0, 30, 50, 80, 95)] == ["○", "◔", "◑", "◕", "●"]
     here = os.path.dirname(os.path.abspath(__file__))
     assert git_branch(tempfile.gettempdir()) is None and git_branch("") is None

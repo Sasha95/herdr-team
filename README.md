@@ -159,7 +159,7 @@ Before asking anyone, an agent decides how serious the problem is:
 | medium | the agent can't solve it alone, or it concerns other projects | the lead, by an ordinary message; you read about it in the final result |
 | serious | data may be lost, something can't be undone, secrets, money, production, an access only you have, the task has to be changed, or the team has tried and can't solve it | you |
 
-For a serious one the agent runs `herdr-team --serious`. You get a herdr notification with a sound, and the first line of the problem stays in red at the top of the team graph until it is solved; a click opens it in full. The agent is shown as `needs input` and waits. Answer it in its pane or with `m` in the graph. The lead is told too and helps if it can. A member goes to you directly only when it is urgent, otherwise through the lead.
+For a serious one the agent runs `herdr-team --serious`. You get a herdr notification with a sound, and the first line of the problem stays in red at the top of the team graph until it is solved; a click opens it in full. The agent is shown as `needs input` and waits. Answer it in its pane or with `m` in the graph. The lead is told too and helps if it can. A member goes to you directly only when it is urgent, otherwise through the lead. If an agent asks back at once about what you have just written to it, it does so in its pane, without the alarm.
 
 A step of a [job](#jobs-one-step-after-another) whose check keeps failing goes the same way: first the agent, after three failures the lead, and you only if the team can't solve it.
 

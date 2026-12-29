@@ -132,6 +132,9 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   assert.ok(worker.includes(`- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n`));
   assert.ok(worker.includes("\n6. Don't send a task or question for another Herdr team to its members: pass it to your lead \"web\""));
   assert.ok(!worker.includes("Other Herdr teams"));
+  // how serious a problem is: a member brings it to the lead, the lead decides, both can call the user
+  for (const [name, rules] of [["web", web], ["worker", worker]]) assert.ok(rules.includes(`${self} --serious app ${name} "<what is wrong`));
+  assert.ok(worker.includes('Write to the lead "web" ("[from worker, reply needed]")') && web.includes("It is yours to decide"));
 });
 
 test("a second team: its lead knows the first team, both leads may message each other, members may not", () => {
