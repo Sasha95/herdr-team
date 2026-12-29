@@ -15,8 +15,11 @@ lead first. Only messages between agents that are in herdr-teams are logged, to
 ~/.local/state/herdr-agent-graph/team-<team>.jsonl, by agent-graph.sh; a message across two teams goes to both logs.
 Finished tasks come from the team journal, <team>/journal.jsonl, and the start of each agent's session from
 <team>/<agent>.session.json, both written by herdr-team.
+
+While the view is open it also reminds the agent that others are stuck on, see View.remind. HERDR_TEAM_REMIND=0 turns it off.
 """
 import codecs
+import fcntl
 import functools
 import glob
 import json
@@ -44,6 +47,8 @@ HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
 FPS, FLY, LABEL_S, FLASH_S, TYPE_S = 15, 1.5, 4.0, 0.8, 1.2
 STUCK_S, LONG_S = 60, 900  # a wait turns red: after a minute if nobody is working on it, else gradually over 15 minutes
 CTX_WARN = 75  # percent: the context is worth clearing before Claude Code compacts it itself, at 83% of a 200k window
+REMIND_EVERY, REMIND_MAX = 600, 3  # the agent others are stuck on: how often it is reminded, how many times per question
+REMIND_TTL = 3600  # an hour after the question and the agent's last work it is too late: say, the team was started again
 GUEST_TTL = 3600  # another team leaves the graph after an hour without messages; its messages stay in the feed
 TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 TEXT, SUB, DIM, FAINT, WHITE = (205, 214, 244), (166, 173, 200), (127, 132, 156), (69, 71, 90), (245, 245, 250)
@@ -95,6 +100,16 @@ def projects(team):
 
 def log_path(team):
     return os.path.join(LOGS, f"team-{team}.jsonl")
+
+
+def reminders_path(team):
+    return os.path.join(LOGS, f"reminders-{team}.jsonl")
+
+
+def remind_due(events, name, asked, now):
+    """events: the reminders sent so far. A newer question starts the count again."""
+    sent = [e["ts"] for e in events if e["to"] == name and e.get("asked", 0) >= asked]
+    return len(sent) < REMIND_MAX and now - max(sent, default=0) >= REMIND_EVERY
 
 
 def session_state(name):
@@ -348,19 +363,38 @@ def statusline(data, team="", name=""):
     print(" · ".join(x for x in (who, f"⎇ {status['branch']}" if status["branch"] else "", ctx, model) if x))
 
 
-def transcript_tokens(session_id):
-    """(context size, model) of the latest request in a Claude Code transcript; the fallback until the statusLine runs."""
+def transcript_tail(session_id):
+    """The last lines of a Claude Code transcript, the latest first."""
     hits = glob.glob(os.path.join(os.path.expanduser("~/.claude/projects"), "*", glob.escape(session_id) + ".jsonl"))
     if not session_id or not hits:
-        return None
+        return []
     try:
         with open(hits[0], "rb") as f:
             f.seek(0, 2)
             f.seek(max(0, f.tell() - 262144))
-            lines = f.read().split(b"\n")
+            return f.read().split(b"\n")[::-1]
     except OSError:
-        return None
-    for line in reversed(lines):
+        return []
+
+
+def interrupted(session_id):
+    """Did the user stop the last turn of this session (Esc, or x in the graph)?"""
+    for line in transcript_tail(session_id):
+        try:
+            e = json.loads(line)
+            if e.get("type") not in ("user", "assistant") or e.get("isSidechain") or e.get("isMeta"):
+                continue
+            content = e["message"]["content"]
+            texts = [content] if isinstance(content, str) else [c.get("text") or "" for c in content]
+        except (ValueError, AttributeError, KeyError, TypeError):
+            continue
+        return any(t.startswith("[Request interrupted by user") for t in texts)
+    return False
+
+
+def transcript_tokens(session_id):
+    """(context size, model) of the latest request in a Claude Code transcript; the fallback until the statusLine runs."""
+    for line in transcript_tail(session_id):
         if b'"usage"' not in line:
             continue
         try:
@@ -591,6 +625,11 @@ class View:
         self.feed = Feed(log_path(team))
         self.journal = Feed(os.path.join(TEAMS, team, "journal.jsonl"))
         self.journal.poll()
+        self.reminders = Feed(reminders_path(team))
+        self.reminders.poll()
+        self.reminding = poll_agents and os.environ.get("HERDR_TEAM_REMIND") != "0"
+        self.quiet, self.worked = {}, {}  # agent -> since when it has been seen quiet, when it was last seen at work
+        self.checked, self.sending = 0, None
         for e in self.feed.poll():  # history: shown in the feed, no packets
             self.place(e)
         self.items = self.everything()  # the feed on screen: messages and finished tasks by time
@@ -773,7 +812,7 @@ class View:
             self.last[key] = max(self.last.get(key, 0), e["ts"])
 
     def merged(self):
-        return sorted(self.feed.events + self.journal.events, key=lambda e: e["ts"])
+        return sorted(self.feed.events + self.journal.events + self.reminders.events, key=lambda e: e["ts"])
 
     def waits(self):
         """{agent: [(whom, since), ...]}: who has asked whom ("[from X, reply needed]") and got no answer yet. A question
@@ -818,11 +857,90 @@ class View:
             return "stuck" if now - max(ts for _, ts in waits[name]) > STUCK_S else "waiting"
         return "cleared" if (self.agents.sessions.get(name) or {}).get("cleared") else st
 
+    def debts(self, waits, states):
+        """{agent: [(who is stuck on it, since), ...]}: the agents at the end of the chains, the ones that wait for nobody
+        themselves. In a loop it is the one that was asked last. An agent that is not running can't be reminded."""
+        found = {}
+        for name in self.names:
+            if states[name] != "stuck":
+                continue
+            seen, todo = set(), [name]
+            while todo:
+                n = todo.pop()
+                if n not in seen:
+                    seen.add(n)
+                    todo += [b for b, _ in waits.get(n, [])]
+            ends = [n for n in seen if n not in waits] or [max((ts, b) for n in seen for b, ts in waits[n])[1]]
+            for b in ends:
+                if b in self.agents.by_name:
+                    found[b] = [(a, ts) for a, w in waits.items() for whom, ts in w if whom == b]
+        return found
+
+    def remind(self, waits, states, now):
+        """Write to the agent that others are stuck on, once it has been quiet for a minute."""
+        for n in self.names:
+            if self.status(n) == "working":
+                self.worked[n] = now
+            if self.status(n) in ("idle", "done"):
+                self.quiet.setdefault(n, now)
+            else:
+                self.quiet.pop(n, None)
+        if now - self.checked < 3 or self.sending and self.sending.is_alive():
+            return
+        self.checked = now
+        for name, who in self.debts(waits, states).items():
+            asked = max(ts for _, ts in who)
+            if (now - max(asked, self.quiet.get(name, now)) < STUCK_S
+                    or now - max(asked, self.worked.get(name, 0)) > REMIND_TTL
+                    or not remind_due(self.reminders.events, name, asked, now)
+                    or self.draft is not None and self.picked == name  # the user is writing to it right now
+                    or self.left(name)):
+                continue
+            text = self.reminder(name, who, name in waits, now)
+            self.sending = threading.Thread(target=self.send_reminder, args=(name, asked, text, now), daemon=True)
+            self.sending.start()
+            return  # one at a time
+
+    def left(self, name):
+        """Is it quiet because the user has stopped it or cleared it with its work open? Then it waits for the user."""
+        last = next((e for e in reversed(self.journal.events) if e["from"] == name), {})
+        if last.get("open") == "cleared" and (self.agents.sessions.get(name) or {}).get("cleared"):
+            return True
+        return interrupted(((self.agents.by_name.get(name) or {}).get("agent_session") or {}).get("value") or "")
+
+    def reminder(self, name, who, waiting, now):
+        """The text says it all: the agent may have been cleared since, and those started earlier don't know the rule."""
+        parts = []
+        for a, ts in who:
+            e = next(e for e in reversed(self.feed.events) if (e["from"], e["to"], e["ts"]) == (a, name, ts))
+            parts.append(f'"{a}" has been waiting for your answer for {ago(now - ts)}. It wrote to you:\n{cut(e["text"], 1500)}')
+        return "\n\n".join(
+            ["[reminder] An automatic message of the team graph: other agents are stuck, because you ended your turn without "
+             "answering them."] + parts + [
+                ("You also wait for an answer, so neither of you goes on: answer what you can now. " if waiting else "")
+                + "Finish what is asked, if it is not finished, and send the result: "
+                f'herdr agent prompt <name> "[from {name}] <text>". If you have answered already or can\'t do it, tell them so in '
+                "one line. If you wait for the user's decision or for a running command, just end your turn, don't decide for the "
+                "user. Don't reply to this reminder itself."])
+
+    def send_reminder(self, name, asked, text, now):
+        path = reminders_path(self.team)
+        os.makedirs(LOGS, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)  # the same team may be open in two graphs: one of them writes
+            log = Feed(path)
+            log.poll()
+            if not remind_due(log.events, name, asked, now):
+                return
+            problem = tell("prompt", name, text)
+            f.write(json.dumps({"ts": round(now, 3), "from": "graph", "to": name, "asked": asked,
+                                "text": f"not delivered: {problem}" if problem else text}, ensure_ascii=False) + "\n")
+
     def tick(self, now):
         problems = self.problems.poll(now)
         picked = self.items[self.sel] if self.sel is not None and self.sel < len(self.items) else None
         new = self.feed.poll()
-        done = self.journal.poll()
+        done = self.journal.poll() + self.reminders.poll()
         for e in done:
             e["_seen"] = now
         for e in new:
@@ -865,6 +983,8 @@ class View:
 
         waits = self.waits()
         states = {n: self.state(n, waits, now) for n in self.names}
+        if self.reminding:
+            self.remind(waits, states, now)
         self.draw_header(cv, w, now)
 
         # links: a faint dotted one from the lead to every teammate, a line that fades out under each message,
@@ -1107,7 +1227,7 @@ class View:
         else:
             self.sel = min(self.sel, len(ev) - 1)
             self.top = min(max(self.top, self.sel - cap + 1), self.sel)
-        nw = min(16, max(len(n) for n in self.node))
+        nw = min(16, max(5, *(len(n) for n in self.node)))  # 5: "graph", which sends the reminders
         for r, e in enumerate(ev[self.top:self.top + cap]):
             yy, picked = fy + 1 + r * per, self.top + r == self.sel
             self.rows.append((yy, yy + per - 1, self.top + r))
@@ -1374,6 +1494,68 @@ def selftest():
         ask("t-a", "t-b", "the first", "")
         ask("t-b", "t-a", "here it is", "")
         assert set(v.waits()) == {"t-lead"}
+        # the reminder goes to the end of the chain; in a loop, to the one asked last
+        def owes(at):
+            waits = v.waits()
+            return {b: [a for a, _ in w] for b, w in v.debts(waits, {n: v.state(n, waits, at) for n in v.names}).items()}
+        ask("t-a", "t-b", "which port?")
+        herdr(t_lead="idle", t_a="done", t_b="idle")
+        assert owes(later) == {"t-b": ["t-a"]} and owes(time.time()) == {}
+        herdr(t_lead="idle", t_a="done", t_b="working")
+        assert owes(later) == {}
+        herdr(t_lead="idle", t_a="done")
+        assert owes(later) == {}  # t-b is not running
+        # it is sent after a quiet minute, then every ten, three times; not to an agent the user has stopped or cleared
+        herdr(t_lead="idle", t_a="done", t_b="idle")
+        real, told, start = globals()["tell"], [], time.time() + 100
+
+        def at(seconds, view=None):
+            view = view or v
+            view.render(120, 40, start + seconds)
+            if view.sending:
+                view.sending.join()
+            return len(told)
+        globals()["tell"] = lambda *command: told.append(command)
+        try:
+            v.reminding = True
+            assert [at(s) for s in (0, 50, 62, 70, 600, 665, 1270, 2000, 3000)] == [0, 0, 1, 1, 1, 2, 3, 3, 3]
+            assert told[0][:2] == ("prompt", "t-b") and "which port?" in told[0][2] and "waiting for your answer for 2m" in told[0][2]
+            assert "t-lead" not in told[0][2] and "You also wait" not in told[0][2]
+            assert re.search(r"graph ━▶ t-b +\[reminder\]", frame(start + 3001))
+            other = View("t", poll_agents=False)  # the graph is opened again: it knows what has been sent
+            other.reminding, other.agents = True, v.agents
+            assert [at(s, other) for s in (3010, 3100)] == [3, 3]
+            os.remove(reminders_path("t"))
+            late = View("t", poll_agents=False)  # a question of yesterday
+            late.reminding, late.agents = True, v.agents
+            assert [at(s, late) for s in (90000, 90100)] == [3, 3]
+
+            def fresh_at(*seconds):
+                view = View("t", poll_agents=False)
+                view.reminding, view.agents = True, v.agents
+                return [at(s, view) for s in seconds]
+            home, os.environ["HOME"] = os.environ.get("HOME"), tmp  # expanduser looks there for the transcript
+            try:
+                os.makedirs(os.path.join(tmp, ".claude", "projects", "p"))
+                v.agents.by_name["t-b"]["agent_session"] = {"value": "s-9"}
+                with open(os.path.join(tmp, ".claude", "projects", "p", "s-9.jsonl"), "w") as f:
+                    f.write(json.dumps({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}})
+                            + "\n" + json.dumps({"type": "system"}) + "\n")
+                assert interrupted("s-9") and fresh_at(0, 70) == [3, 3]
+                v.agents.by_name["t-b"].pop("agent_session")
+                assert not interrupted("") and not interrupted("s-8")
+            finally:
+                os.environ.pop("HOME") if home is None else os.environ.update(HOME=home)
+            assert fresh_at(0, 70) == [3, 4]
+        finally:
+            globals()["tell"], v.reminding = real, False
+            v.agents.by_name["t-b"].pop("agent_session", None)
+            v.reminders.events.clear()
+            os.remove(reminders_path("t"))
+        ask("t-b", "t-a", "what for?")
+        assert owes(later) == {"t-a": ["t-lead", "t-b"]}
+        ask("t-a", "t-b", "for tests", "")
+        ask("t-b", "t-a", "done", "")
         # cleared by the user with its work open: it still waits for the answer
         ask("t-b", "t-a")
         journal = {"ts": time.time() + 0.1, "agent": "t-b", "session": "s-2", "branch": "", "text": "which one?", "open": "cleared"}

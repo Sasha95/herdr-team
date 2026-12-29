@@ -10,6 +10,7 @@
 #        herdr-team --teams                      list the teams started on this machine, lead first
 #        herdr-team --journal TEAM [WORD]        finished tasks: the latest 20, or all that mention WORD
 #        herdr-team --session ID [WORD]          a session from a journal in short, or the parts that mention WORD
+#        herdr-team --schedule TEAM              tasks the agents get by the clock or after another agent, see team-schedule.py
 #        herdr-team --clear TEAM NAME            have the agent write down what is open, then clear its session
 #        herdr-team --jobs TEAM                  jobs: chains of steps, each started when the one before it is finished
 #        herdr-team --stop-job TEAM JOB          stop a job: its next steps don't start
@@ -36,6 +37,7 @@ herdr=${HERDR_BIN_PATH:-herdr}
 root="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-team"
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 graph="$HOME/.claude/hooks/agent-graph.py"
+schedule="$HOME/.claude/hooks/team-schedule.py"
 tab=$(printf '\t')
 
 # teams: TEAM<TAB>NAME<TAB>PATH<TAB>ROLE of every team started here, each team's lead first
@@ -345,6 +347,10 @@ $4"
   fi
   exit 0
   ;;
+--schedule)
+  [ -f "$schedule" ] || { echo "herdr-team: run install.sh first, $schedule is missing" >&2; exit 1; }
+  exec python3 "$schedule" show "$2"
+  ;;
 --session)
   # only sessions from the journals: the agents may run this without confirmation
   case $2 in "" | *[!A-Za-z0-9-]*) echo "usage: herdr-team --session ID [WORD]" >&2; exit 2 ;; esac
@@ -485,7 +491,7 @@ team_here() {
   done
 }
 
-case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --clear TEAM NAME" >&2; exit 2 ;; esac
+case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --schedule TEAM | --clear TEAM NAME" >&2; exit 2 ;; esac
 if [ $# -gt 0 ]; then
   team=$1
   label=$(basename "$team" .txt)
@@ -519,6 +525,8 @@ lead=$(printf '%s\n' "$members" | head -n 1 | cut -f1)
   /^[ \t]*check:/ { sub(/^[ \t]*check:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); if (n != "" && $0 != "") print n "\t" $0; next }
   { n = $1 }' "$team" > "$dir/checks.tsv"
 printf '%s\n' "$members" > "$dir/team.tsv"
+# the schedule is next to the team file: app.schedule.txt by app.txt
+[ "$team" = "$dir/team.tsv" ] || printf '%s\n' "$(cd "$(dirname "$team")" && pwd)/$label.schedule.txt" > "$dir/schedule.path"
 # TEAM<TAB>LEAD of the other teams
 leads=$(teams | awk -F'\t' -v t="$label" '$1 != t && !seen[$1]++ { print $1 "\t" $2 }')
 
@@ -534,7 +542,7 @@ Team rules:
 2. If the task spans several projects, do your part and hand the rest to the owners, each their own part: what is already done, the contract (endpoints, fields, types, request and response examples), file paths and exactly what is needed from them. If your part depends on someone else's, ask for it first and continue when the reply arrives.
 3. You may read another project to understand the contract, but only its own agent may change it. Don't delegate work in another project to subagents.
 4. If you changed something others depend on (APIs, shared types, environment variables, routes), immediately tell those affected what changed and where.
-5. A message that starts with "[from X]" or "[from X, reply needed]" came from agent X, not from the user. Carry out its task by these same rules; when done, reply in one message to whoever is waiting for the result (X or the agent X named), if anyone is. When forwarding such a task, say who is waiting for the result. If it is a report, continue your work taking it into account. Don't reply to reports and acknowledgements and don't say thanks, or the agents will loop. Don't return a task to the sender without doing your part.
+5. A message that starts with "[from X]" or "[from X, reply needed]" came from agent X, not from the user. Carry out its task by these same rules; when done, reply in one message to whoever is waiting for the result (X or the agent X named), if anyone is. When forwarding such a task, say who is waiting for the result. If it is a report, continue your work taking it into account. Don't reply to reports and acknowledgements and don't say thanks, or the agents will loop. Don't return a task to the sender without doing your part. A message that starts with "[reminder]" is sent by the team graph when others are stuck because you have not answered them: answer them, not the graph.
 EOF
   if [ "$1" = "$lead" ]; then
     cat <<EOF
@@ -661,6 +669,8 @@ printf '%s\n' "$leads" | while IFS=$tab read -r t l; do
     | .permissions.allow = $a + (["Bash(herdr agent prompt \($n):*)", "Bash(herdr agent wait \($n):*)"] - $a)' "$f") &&
     printf '%s\n' "$new" > "$f"
 done
+
+[ -f "$schedule" ] && python3 "$schedule" start "$label"
 
 # the user watches the agents start; what came of it is in start.log
 if $attach; then exec "$herdr"; fi
