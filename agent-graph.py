@@ -1592,13 +1592,14 @@ def selftest():
         v.sel, shown = None, frame(later + 2)
         assert "⚠ t-a: The key has leaked" in shown.splitlines()[0] + shown and re.search(r"t-a +⚠ you", shown)
         assert states(later) == ["waiting", "blocked", "cleared"], states(later)
+        assert owes(later) == {}  # no reminder either: it is the user's turn
         v.notice = ("", 0)
         v.key((5, 1))
         assert v.modal and "Revoke it?" in frame(later + 2)
         write({**problem, "solved": {"ts": 1, "agent": "t-lead", "text": "revoked"}})
         shown = frame(later + 4)
         assert v.modal and v.items[v.sel]["problem"] == 1 and "Solved by t-lead: revoked" in shown and "⚠ t-a" not in shown
-        assert states(later) == ["stuck", "done", "cleared"]
+        assert states(later) == ["stuck", "done", "cleared"] and owes(later) == {"t-a": ["t-lead"]}
         v.key("\x1b")
         v.sel = None
         # a click on an agent only picks it, then d asks Herdr for the window with the diff of the folder it works in

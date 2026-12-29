@@ -491,7 +491,7 @@ team_here() {
   done
 }
 
-case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --schedule TEAM | --clear TEAM NAME" >&2; exit 2 ;; esac
+case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --schedule TEAM | --clear TEAM NAME | --jobs TEAM | --stop-job TEAM JOB | --problems TEAM" >&2; exit 2 ;; esac
 if [ $# -gt 0 ]; then
   team=$1
   label=$(basename "$team" .txt)
