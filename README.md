@@ -102,6 +102,7 @@ Each agent gets the team roster and the rules in its system prompt (full text in
 7. A finished task goes to the team journal, see [Journal and clean sessions](#journal-and-clean-sessions).
 8. Finished work is continued from its journal entry. If that is not enough, or the first fix didn't work, the agent reads the old session instead of guessing.
 9. The lead takes your bug reports, finds the work in the journal and forwards the problem to the agent who did it.
+10. Work that goes from one agent to the next is started by the lead as a job, see [Jobs](#jobs-one-step-after-another).
 
 Agents write to each other with `herdr agent prompt <name> "[from web] …"`. The message arrives even if the recipient is busy. The `[from X]` prefix tells an agent's message apart from yours. An agent that waits for an answer writes `[from X, reply needed]`: from this the graph knows who waits for whom.
 
@@ -111,6 +112,42 @@ An example with three agents. Agent `web` was given the task "Let users export t
 3. `api` added the endpoint and replied to `web`.
 
 Each agent changes only its own project.
+
+### Jobs: one step after another
+
+When each agent builds on the result of the one before, the lead starts a job: all the steps in order, with a task for each agent. You don't have to ask for it, just describe what you want.
+
+```bash
+herdr-team --job app web "Export to CSV" worker "Job that builds the CSV" api "POST /exports that starts the job"
+```
+
+1. The first agent gets its step. The others don't start yet.
+2. When the agent says it is done, the script runs the check of its project. If the check fails, nothing is recorded, the agent gets the output, fixes the problem and tries again. The next agent keeps waiting.
+3. When the check passes, the step goes to the journal, the lead gets a report, and the next agent gets its step together with what was done before. Nobody has to remember to hand it over.
+4. After the last step the lead checks the whole: does it do what you asked, do the parts fit together, does it work from one end to the other. What is wrong goes back to the agent whose part it is.
+5. You get the final result from the lead. You don't review the steps in between.
+
+**The check** is the `test` and `build` scripts of the project's `package.json`, those that are there. For any other project, or to run something else, write it in the team file under the member (`none` turns the check off) and run `herdr-team` with that file again:
+
+```
+api     ~/app/api     Node.js API: the HTTP API the frontend uses
+  check: npm run lint && npm test
+worker  ~/app/worker  Background jobs: queues, scheduled tasks, emails
+  check: make test
+```
+
+It runs in the member's folder with `CI=true`; exit status 0 means it passed. A project with no `package.json` scripts and no `check:` line has no automatic check, only the agent's own word. A check has to fit into 10 minutes, the longest that Claude Code lets a command run by default.
+
+**If an agent can't fix it**, the lead is told after every third failed check, with the end of the output, and helps: explains, or has another agent fix the cause. If the team can't solve it, the lead tells you. Until then the job stands still.
+
+If an agent can't take its step at that moment (it waits for your decision or is not running), it gets it when its next turn ends. After a clearing the new session knows its step too.
+
+```bash
+herdr-team --jobs app         # ✓ finished, ▶ in progress, ○ not started
+herdr-team --stop-job app 3   # the next steps don't start, the agent at work is told to stop
+```
+
+The steps of a job go strictly one after another. The lead hands out independent parts by ordinary messages, so they run at the same time. The messages of a job are sent by the script, so the graph does not draw them as arrows; finished steps are in its feed. The jobs are kept in `~/.local/state/herdr-team/<team>/jobs/`, the checks from the team file in `checks.tsv` next to it.
 
 ### Journal and clean sessions
 
@@ -176,7 +213,7 @@ To start the next agent when another one finishes its part of a task, no schedul
 
 ### Permissions
 
-Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, read the journal of its team and the sessions named in the journals. The lead may also write to the leads of other teams and list the teams (`herdr-team --teams`). The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
+Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, read the journal of its team and the sessions named in the journals. The lead may also write to the leads of other teams, list the teams (`herdr-team --teams`), and start and stop jobs. An agent that finishes a step of a job runs the check of its project without confirmation: the command comes from your team file or from the project's `package.json`, never from another agent's message. The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
 
 > ⚠️ An agent carries out its teammates' messages without your confirmation. A harmful instruction that reaches one agent (for example, from a web page) can spread to the others.
 

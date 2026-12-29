@@ -28,6 +28,7 @@ case "$1 $2" in
     if [ -f '${home}/asks' ]; then echo '{"error":{"message":"timed out"}}'
     elif [ -f '${home}/busy' ]; then echo '{"result":{"type":"agent_started"}}'
     else touch '${home}/busy'; echo '{"error":{"code":"agent_pane_busy"}}'; fi ;;
+  "agent prompt") if [ "$3" = "$(cat '${home}/blocked' 2>/dev/null)" ]; then echo '{"error":{"code":"agent_blocked"}}'; exit 1; fi ;;
   "agent get") printf '{"result":{"agent":{"agent_status":"%s"}}}' "$(cat '${home}/status' 2>/dev/null || echo idle)" ;;
 esac
 `,
@@ -61,6 +62,7 @@ const lines = (out) => out.trim().split("\n").sort();
 const app = "# name path role\nweb  ~/web   Next.js frontend: pages,  components\n\napi  ~/api   Node.js API\nworker ~/worker Background jobs\n";
 const may = (...names) => names.flatMap((n) => [`Bash(herdr agent prompt ${n}:*)`, `Bash(herdr agent wait ${n}:*)`]);
 const own = (team, name) => [`Bash(${self} --done ${team} ${name}:*)`, `Bash(${self} --journal ${team}:*)`, `Bash(${self} --session:*)`];
+const leads = (team, name) => [`Bash(${self} --teams)`, `Bash(${self} --job ${team} ${name}:*)`, `Bash(${self} --jobs ${team})`, `Bash(${self} --stop-job ${team}:*)`];
 
 test("starts missing teammates with team rules, leaves running ones alone, opens the graph by the lead", () => {
   const { home, run, teamFile, state, read, allow } = setup();
@@ -92,7 +94,7 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
     "pane rename w1:p2 worker",
   ]);
   // every teammate may message and wait for each of the others; the lead (first line) may also list the teams
-  assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), ...own("app", "web"), `Bash(${self} --teams)`]);
+  assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), ...own("app", "web"), ...leads("app", "web")]);
   assert.deepStrictEqual(allow("app", "worker.settings.json"), [...may("web", "api"), ...own("app", "worker")]);
   // the hooks that note a new session, keep the summary of a compacted one and clear a finished one
   const { hooks } = JSON.parse(read("app", "worker.settings.json"));
@@ -133,12 +135,12 @@ test("a second team: its lead knows the first team, both leads may message each 
   const boss = read("ops", "boss.md");
   assert.ok(boss.includes(`\n"app" — lead "web":\n- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n`));
   assert.ok(!boss.includes("none yet"));
-  assert.deepStrictEqual(allow("ops", "boss.settings.json"), [...may("db", "web"), ...own("ops", "boss"), `Bash(${self} --teams)`]);
+  assert.deepStrictEqual(allow("ops", "boss.settings.json"), [...may("db", "web"), ...own("ops", "boss"), ...leads("ops", "boss")]);
   assert.deepStrictEqual(allow("ops", "db.settings.json"), [...may("boss"), ...own("ops", "db")]);
   assert.strictEqual(JSON.parse(read("ops", "db.settings.json")).statusLine, undefined); // no graph installed here
   // the first team's lead got the new lead added, once, even when the second team starts again
   run(teamFile("ops", "boss ~/boss Ops coordinator\ndb ~/db Database\n"));
-  assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), ...own("app", "web"), `Bash(${self} --teams)`, ...may("boss")]);
+  assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), ...own("app", "web"), ...leads("app", "web"), ...may("boss")]);
   assert.deepStrictEqual(allow("app", "api.settings.json"), [...may("web", "worker"), ...own("app", "api")]);
   assert.strictEqual(
     run("--teams"),
@@ -371,4 +373,164 @@ test("a lead that stops at a question of Claude Code: the graph and the other ag
   const calls = fs.readFileSync(path.join(home, "calls"), "utf8");
   assert.match(calls, /^pane run w1:p9 python3 .*--team 'duo'$/m);
   assert.match(calls, /^agent start duo-web /m);
+});
+
+test("a job: a finished step is reported to the lead and starts the next one, the lead checks the whole at the end", () => {
+  const { home, run, runIn, teamFile, read, state } = setup();
+  run(teamFile("app", app));
+  // the messages sent since the last look, as [to, text]
+  const sent = () => {
+    const file = path.join(home, "calls");
+    const calls = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+    fs.rmSync(file, { force: true });
+    return calls.split(/^(?=agent |api |pane |tab |workspace )/m).filter((c) => c.startsWith("agent prompt ")).map((c) => c.match(/^agent prompt (\S+) ([^]*)\n$/).slice(1));
+  };
+  const fails = (...args) => {
+    try {
+      run(...args);
+    } catch (e) {
+      return e.stderr;
+    }
+  };
+  sent();
+  assert.strictEqual(run("--jobs", "app"), "No jobs yet.\n");
+  assert.match(fails("--job", "app", "api", "CSV", "web", "x"), /only the lead/);
+  assert.match(fails("--job", "app", "web", "CSV", "api"), /usage/);
+  assert.match(fails("--job", "app", "web", "CSV", "api", "x", "nobody", "y"), /no agent "nobody"/);
+  assert.ok(!fs.existsSync(state("app", "jobs")));
+
+  assert.match(run("--job", "app", "web", 'Export to "CSV"', "worker", "Build the file\nwith `all` $columns", "api", "Add POST /exports"), /^Job 1 is started/);
+  let out = sent();
+  assert.deepStrictEqual(out.map((m) => m[0]), ["worker"]); // api waits
+  assert.ok(out[0][1].startsWith('[job 1, step 1 of 2] Export to "CSV"\n\nYour step, in the words of the lead:\nBuild the file\nwith `all` $columns\n'));
+  assert.ok(out[0][1].endsWith(`${self} --done app worker --step 1 "<summary>"`));
+
+  // only the agent whose turn it is moves the job, and only on purpose
+  assert.match(fails("--done", "app", "worker", "Fixed a typo"), /not saved\. You have a step of job 1/);
+  assert.match(fails("--done", "app", "api", "--step", "1", "early"), /no step for you now/);
+  assert.match(fails("--done", "app", "worker", "--step", "1", " "), /summary is empty/);
+  assert.throws(() => read("app", "journal.jsonl"));
+  run("--done", "app", "worker", "--step", "none", "Fixed a typo");
+  run("--done", "app", "worker", "--open", "Half of it");
+  assert.deepStrictEqual(sent(), []);
+  // cleared in the middle of the step: the new session knows it
+  assert.match(runIn('{"source":"clear","session_id":"s2"}', {}, "--hook-start", "app", "worker"), /You have a step to finish[^]*Build the file[^]*Half of it/);
+
+  assert.match(run("--done", "app", "worker", "--step", "1", "Job export-csv, file in /tmp"), /End your turn now/);
+  out = sent();
+  assert.deepStrictEqual(out.map((m) => m[0]), ["web", "api"]);
+  assert.match(out[0][1], /^\[job 1, step 1 of 2 finished\] [^]*worker: Job export-csv, file in \/tmp[^]*"api" has its step now/);
+  assert.match(out[1][1], /^\[job 1, step 2 of 2\] [^]*Add POST \/exports\n\nWhat was done before:\n- worker: Job export-csv, file in \/tmp\n/);
+  assert.match(fails("--done", "app", "worker", "--step", "1", "again"), /no step for you now/);
+  assert.match(run("--jobs", "app"), /^job 1: Export to "CSV"\n  ✓ worker: Build the file\n  ▶ api: Add POST \/exports\n  ○ web: check the whole job\n$/);
+  const entry = JSON.parse(read("app", "journal.jsonl").trim().split("\n").at(-1));
+  assert.strictEqual(entry.text, 'Job export-csv, file in /tmp\n(job 1, step 1 of 2: Export to "CSV")');
+  assert.strictEqual(entry.open, undefined);
+
+  run("--done", "app", "api", "--step", "1", "POST /exports");
+  out = sent();
+  assert.deepStrictEqual(out.map((m) => m[0]), ["web"]); // one message, not a report and the check
+  assert.match(out[0][1], /^\[job 1, final check\] [^]*- worker: Job export-csv[^]*- api: POST \/exports[^]*--done app web --step 1/);
+  assert.strictEqual(run("--done", "app", "web", "--step", "1", "Works"), "Job 1 is finished.\nSaved to the team journal.\n");
+  assert.match(run("--jobs", "app"), /^job 1 · finished: /);
+  run("--done", "app", "web", "Something else"); // no step to finish any more
+  assert.deepStrictEqual(sent(), []);
+
+  // the lead's own step in the middle of a job: it reads the step in the answer of the command
+  assert.match(run("--job", "app", "web", "Two", "web", "Draw it"), /The next step is yours[^]*\[job 2, step 1 of 1\] Two[^]*Draw it/);
+  out = run("--done", "app", "web", "--step", "2", "Drawn");
+  assert.ok(/\[job 2, final check\] Two/.test(out) && !out.includes("End your turn"));
+  assert.deepStrictEqual(sent(), []);
+});
+
+test("a job: an agent that can't take its step gets it after its turn; a stopped job goes no further", () => {
+  const { home, run, runIn, teamFile, state } = setup();
+  run(teamFile("app", app));
+  const calls = () => fs.readFileSync(path.join(home, "calls"), "utf8");
+  const turnEnds = () => {
+    fs.rmSync(path.join(home, "calls"), { force: true });
+    runIn("{}", { HERDR_ENV: "1", HERDR_PANE_ID: "w9:p1" }, "--hook-stop", "app", "api");
+    return fs.existsSync(path.join(home, "calls")) ? calls() : "";
+  };
+  fs.writeFileSync(path.join(home, "blocked"), "api");
+  assert.match(run("--job", "app", "web", "One", "api", "Do it", "worker", "Then this"), /"api" can't take a message now/);
+  fs.writeFileSync(path.join(home, "blocked"), "w9:p1");
+  turnEnds(); // still blocked: kept
+  fs.rmSync(path.join(home, "blocked"));
+  assert.match(turnEnds(), /^agent prompt w9:p1 \[job 1, step 1 of 2\] One\n/);
+  assert.strictEqual(turnEnds(), ""); // once
+
+  assert.strictEqual(run("--stop-job", "app", "1"), "Job 1 is stopped.\n");
+  assert.match(calls(), /^agent prompt api \[job 1\] The job is stopped/m);
+  assert.strictEqual(run("--stop-job", "app", "1"), "Job 1 is over already.\n");
+  assert.throws(() => run("--done", "app", "api", "--step", "1", "Done"), /no step for you now/);
+  run("--done", "app", "api", "Done"); // an ordinary task now
+  assert.match(run("--jobs", "app"), /^job 1 · stopped: One\n  ○ api/);
+
+  // stopped before the agent got its step: it never hears of it
+  fs.writeFileSync(path.join(home, "blocked"), "api");
+  run("--job", "app", "web", "Two", "api", "Do it");
+  run("--stop-job", "app", "2");
+  fs.rmSync(path.join(home, "blocked"));
+  assert.strictEqual(turnEnds(), "");
+  assert.throws(() => run("--stop-job", "app", "../1"), /usage/);
+  assert.ok(fs.existsSync(state("app", "jobs", "2.json")));
+});
+
+test("a job goes on only after the check of the project passes; after three failures the lead is told", () => {
+  const { home, run, runIn, teamFile, read, state } = setup();
+  const dir = (name, scripts, lock) => {
+    fs.mkdirSync(path.join(home, name), { recursive: true });
+    if (scripts) fs.writeFileSync(path.join(home, name, "package.json"), JSON.stringify({ scripts }));
+    if (lock) fs.writeFileSync(path.join(home, name, lock), "");
+  };
+  dir("web", { test: 'echo "Error: no test specified" && exit 1', build: "vite build" }, "pnpm-lock.yaml");
+  dir("api", { test: "jest" });
+  dir("worker");
+  const file = teamFile("app", "web ~/web Lead\n# comment\napi ~/api API\n\tcheck: echo \"ci=$CI in $(basename \"$PWD\")\"; test -f ok || { echo broken >&2; exit 3; }\nworker ~/worker Jobs\n");
+  run(file);
+  assert.strictEqual(read("app", "team.tsv"), `web\t${home}/web\tLead\napi\t${home}/api\tAPI\nworker\t${home}/worker\tJobs\n`);
+  runIn("", { cwd: path.join(home, "web"), HERDR_ENV: "1" }); // started from its folder, by team.tsv: the check stays
+  assert.match(read("app", "checks.tsv"), /^api\techo "ci=[^\n]*\n$/);
+
+  const prompts = () => {
+    const calls = fs.existsSync(path.join(home, "calls")) ? fs.readFileSync(path.join(home, "calls"), "utf8") : "";
+    fs.rmSync(path.join(home, "calls"), { force: true });
+    return calls.split(/^(?=agent |api |pane |tab |workspace )/m).filter((c) => c.startsWith("agent prompt "));
+  };
+  const done = (name) => {
+    try {
+      run("--done", "app", name, "--step", "1", "Ready");
+      return "";
+    } catch (e) {
+      return e.stderr;
+    }
+  };
+  prompts();
+  run("--job", "app", "web", "Export", "api", "Endpoint", "worker", "Task");
+  assert.match(prompts()[0], /timeout of 600000: echo "ci=/);
+  const failure = done("api");
+  assert.match(failure, /not saved, the check failed \(exit status 3\)[^]*ci=true in api\nbroken\n[^]*fix the problem and run the same command again/);
+  done("api");
+  assert.deepStrictEqual(prompts(), []); // nobody else is bothered, the next one waits
+  assert.match(done("api"), /failed 3 times, so the lead is told/);
+  const told = prompts();
+  assert.strictEqual(told.length, 1);
+  assert.match(told[0], /^agent prompt web \[job 1, step 1 of 2 is stuck\] Export\n[^]*broken[^]*The next step has not started/);
+  assert.throws(() => read("app", "journal.jsonl"));
+
+  fs.writeFileSync(path.join(home, "api", "ok"), "");
+  assert.strictEqual(done("api"), "");
+  const next = prompts();
+  assert.deepStrictEqual(next.map((c) => c.split(" ")[2]), ["web", "worker"]);
+  assert.ok(!next[1].includes("runs the check")); // no package.json, no check: line
+  assert.strictEqual(done("worker"), "");
+  assert.match(prompts()[0], /final check[^]*timeout of 600000: pnpm run build\n/); // the test script of npm init is not a test
+  // no line in the file any more: package.json again; none: no check at all
+  run(teamFile("app", "web ~/web Lead\n check: none\napi ~/api API\nworker ~/worker Jobs\n"));
+  assert.strictEqual(done("web"), "");
+  prompts();
+  run("--job", "app", "web", "Two", "api", "Endpoint");
+  assert.match(prompts()[0], /timeout of 600000: npm run test\n/);
+  assert.ok(fs.existsSync(state("app", "jobs", "1.log")));
 });
