@@ -258,7 +258,7 @@ The same hook writes the messages to the log, only for messages between agents o
 
 ### Git diff of an agent
 
-The window opens over the graph and shows the diff in Hunk: the files on the left, the changes on the right. `Esc`, `q` or a click on the ✕ closes it, the other keys are Hunk's own (`s` hides the files, `?` shows them all).
+The window opens over the graph and shows the diff in Hunk: the files on the left, the changes on the right. `Esc` or `q` closes it (a click outside does not: herdr ignores such clicks), the other keys are Hunk's own (`s` hides the files, `?` shows them all).
 
 - It shows the folder the agent works in. There are two views, and the bottom row says which one is open: what is not committed yet, and what the branch has added to the main one up to its last commit, that is what a pull request will contain. `Ctrl+T` or a click on the bottom row switches between them. The window opens with the uncommitted changes; if there are none, with the commits of the branch, which Hunk lists at the top.
 - What the agent wrote in the journal about these changes stands next to the code: the lines about files at those files, the rest at the first change.

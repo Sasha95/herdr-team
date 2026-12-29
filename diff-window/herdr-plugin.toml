@@ -8,7 +8,7 @@ platforms = ["linux", "macos"]
 
 [[panes]]
 id = "changes"
-title = " git diff · Esc or ✕ to close "
+title = " git diff · Esc to close "
 placement = "popup"
 width = "88%"
 height = "84%"

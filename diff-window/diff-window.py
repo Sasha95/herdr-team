@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""The changes of one agent in a Herdr popup: Hunk, plus what it lacks as a window: a ✕ in the corner and Esc to close,
+"""The changes of one agent in a Herdr popup: Hunk, plus what it lacks as a window: Esc to close,
 and a bottom row that switches between the uncommitted changes and the commits of the branch.
 
 Herdr runs it in the agent's folder (herdr-plugin.toml), the team graph asks for it on the key d.
 Hunk gets the theme that is set in Herdr with Herdr's own background (its own look if none is set), and notes for the
 changes: what the agent wrote about them in the team journal (HERDR_TEAM_JOURNAL, HERDR_TEAM_AGENT).
 Hunk opens at the place where the window was closed (remember-place.mjs).
+A click outside the popup cannot close it: Herdr drops such clicks and does not pass them on.
 HERDR_TEAM_DIFF is a shell command to run instead of Hunk; its $1 is what to compare with, e.g. HEAD.
 """
 import fcntl
@@ -24,11 +25,9 @@ import tty
 from datetime import datetime
 from functools import lru_cache
 
-STRIP = 4  # columns on the right that the viewer does not get: the ✕ stands there
 ESC = re.compile(rb"\x1b|\x1b\[27(;1(:1)?)?u")  # plain, and in the kitty keyboard protocol
 SWITCH = re.compile(rb"\x14|\x1b\[(116|1077)(:\d*)*;5(:1)?u|\x1b\[27;5;116~")  # Ctrl+T, in a Russian layout too: 1077 is "е"
 MOUSE = re.compile(rb"\x1b\[<(\d+);(\d+);(\d+)[Mm]")
-CROSS = "\x1b[1;{}H\x1b[0;1;38;2;243;139;168m✕\x1b[0m"
 RESET = "\x1b[r\x1b[<u\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l"
 # Herdr theme -> the same one in Hunk: dark, light
 THEMES = [("catppuccin", "catppuccin-mocha", "catppuccin-latte", "catppuccin-latte"),
@@ -190,7 +189,7 @@ def write(fd, data):
 
 
 def resize(fd, size):
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(1, size.lines - 1), max(20, size.columns - STRIP), 0, 0))
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(1, size.lines - 1), max(20, size.columns), 0, 0))
 
 
 def bar(options, shown, columns):
@@ -207,9 +206,9 @@ def bar(options, shown, columns):
 
 
 def meant(data, size, other):
-    """What a key or a click is for: "close" (Esc, the ✕), "switch" (Ctrl+T, the bottom row), None: for the viewer."""
+    """What a key or a click is for: "close" (Esc), "switch" (Ctrl+T, the bottom row), None: for the viewer."""
     clicks = [(int(x), int(y)) for b, x, y in MOUSE.findall(data) if b == b"0"]
-    if ESC.fullmatch(data) or any(y == 1 and x > size.columns - STRIP for x, y in clicks):
+    if ESC.fullmatch(data):
         return "close"
     return "switch" if SWITCH.fullmatch(data) or any(y == size.lines and x in other for x, y in clicks) else None
 
@@ -221,7 +220,7 @@ def say(text):
 
 
 def show(argv, options, shown):
-    """Run the viewer in a terminal of its own, a bit smaller than the window, until it quits or the window has something
+    """Run the viewer in a terminal of its own, one row lower than the window, until it quits or the window has something
     else to do. Returns its exit status, or "close", or "switch": show the other changes."""
     size = os.get_terminal_size()
     pid, fd = pty.fork()
@@ -253,7 +252,7 @@ def show(argv, options, shown):
                 write(1, out)
             elif not ready:  # a pause in the output: not in the middle of an escape sequence
                 drawn = True
-                write(1, f"\x1b7\x1b[1;{size.lines - 1}r{CROSS.format(size.columns - 1)}\x1b[{size.lines};1H{row}\x1b8".encode())
+                write(1, f"\x1b7\x1b[1;{size.lines - 1}r\x1b[{size.lines};1H{row}\x1b8".encode())
             if 0 in ready:
                 data = os.read(0, 4096)
                 if data == b"\x1b" and select.select([0], [], [], 0.05)[0]:  # the start of a longer key sequence

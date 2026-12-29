@@ -8,7 +8,7 @@ const path = require("node:path");
 const script = path.join(__dirname, "diff-window.py");
 
 // Runs the window in a terminal of 100x30 in a git repository, against a fake hunk that prints its arguments and the size
-// of its terminal, then waits. Types `input` once the ✕ is there; of several inputs, the next one when it is drawn again.
+// of its terminal, then waits. Types `input` once the bottom row is there; of several inputs, the next one when it is drawn again.
 // Returns the screen output and what hunk was given.
 function setup() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "diff-window-"));
@@ -41,7 +41,7 @@ while time.time() < end:
         if not chunk:
             break
         out += chunk
-    elif keys and ("✕".encode() in out[seen:] or b"Any key" in out[seen:]):
+    elif keys and (b"\\x1b[30;1H" in out[seen:] or b"Any key" in out[seen:]):
         seen = len(out)
         os.write(fd, keys.pop(0).encode())
 print("closed" if time.time() < end else "still open")
@@ -56,7 +56,7 @@ print(out.decode("utf-8", "replace"))
   return { dir, repo, git, hunk, run };
 }
 
-test("Hunk with the changes and Herdr's theme; Esc and a click on the ✕ close the window", () => {
+test("Hunk with the changes and Herdr's theme; Esc closes the window", () => {
   const { repo, git, hunk, run } = setup();
   hunk();
   fs.writeFileSync(path.join(repo, "a"), "1\n");
@@ -68,9 +68,9 @@ test("Hunk with the changes and Herdr's theme; Esc and a click on the ✕ close 
   assert.match(seen, /^closed/);
   assert.match(seen, /args: diff HEAD --no-watch --sidebar --theme tokyo-night --transparent-bg\r/);
   assert.doesNotMatch(run("\x1b", { env: { HUNK_HELP: "an older Hunk" } }), /--no-watch/);
-  assert.match(seen, /size: 29 96\r/); // the ✕ has the other 4 columns, the switch the last row
+  assert.match(seen, /size: 29 100\r/); // the switch has the last row
   assert.match(seen, /daemon off: 1\r/);
-  const plain = run("\x1b[<0;99;1M"); // no theme in Herdr's config: Hunk's own look
+  const plain = run("\x1b"); // no theme in Herdr's config: Hunk's own look
   assert.match(plain, /^closed[^]*args: diff HEAD --no-watch --sidebar\r/);
   assert.match(run("\x1b", { env: { HUNK_HELP: "--extension <path>" } }), /--sidebar --extension \S+\/remember-place\.mjs\r/);
 
