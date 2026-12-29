@@ -267,7 +267,7 @@ In this example, `api` has finished its task and its session is cleared, `web` w
 | `working` | green, shimmering | works on a task |
 | `needs input` | yellow, blinking | waits for your decision |
 | `waiting` | blue | ended its turn and waits for another agent: below is for whom and since when |
-| `stuck` | red, blinking | waits for over a minute, and nobody it depends on is working: they wait for each other, or the answer was forgotten |
+| `stuck` | red, blinking | waits for over a minute, and nobody it depends on is working: they wait for each other, or the answer was forgotten; the graph [reminds](#reminders) the one it depends on |
 | `cleared` | teal, ✓ | recorded its task and its session is cleared: below is the first line of the summary |
 | `done` | teal, ✓ | ended its turn, you haven't looked at it yet |
 | `free` | gray, ○ | waits for nobody, you can give it a task (`idle` in herdr) |
@@ -286,6 +286,18 @@ In this example, `api` has finished its task and its session is cleared, `web` w
 - Below is the feed of messages and finished tasks: `↑↓` or the wheel to select, `Enter` to read in full, `Esc` to go back, `q` to quit. `◌ open` is unfinished work written down before a clearing or at a compaction.
 
 The same hook writes the messages to the log, only for messages between agents of herdr-team teams. A message to another team goes into the logs of both teams. The hook logs the send attempt, so the graph counts the same text repeated within 90 seconds as one message.
+
+### Reminders
+
+When an agent is `stuck`, the graph writes to the one it depends on, so you don't have to. It is a plain script, no agent watches the team. The reminder names who waits and for how long, and repeats the question word for word, because the session may have been cleared since. In the feed it is a message from `graph`.
+
+- It goes to the end of the chain: if `web` waits for `api` and `api` for `worker`, only `worker` gets it. If agents wait for each other, it goes to the one asked last.
+- It is sent when that agent has been quiet for a minute, and again every 10 minutes, three times at most per question. After that the graph only keeps blinking, and it is up to you.
+- An agent is not reminded if you stopped it (`x` or `Esc`) or cleared its context with work still open: it waits for you. Nor if more than an hour has passed since the question and since the agent last worked, so a team started the next day is not woken by yesterday's questions.
+- Nobody is reminded while the graph is closed, and agents of another team never are: the graph can't tell what they are doing. An agent that is not running isn't either.
+- The reminder is typed into the agent's pane. If you are typing there at that very moment, it is added to your text.
+
+To turn reminders off, set `HERDR_TEAM_REMIND=0` before starting the graph. The sent ones are in `~/.local/state/herdr-agent-graph/reminders-<team>.jsonl`.
 
 ### Git diff of an agent
 
