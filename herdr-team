@@ -14,7 +14,10 @@
 #        herdr-team --clear TEAM NAME            have the agent write down what is open, then clear its session
 #        herdr-team --jobs TEAM                  jobs: chains of steps, each started when the one before it is finished
 #        herdr-team --stop-job TEAM JOB          stop a job: its next steps don't start
+#        herdr-team --problems TEAM              serious problems: those that wait for the user and the latest solved ones
 # used by the agents and their hooks:
+#        herdr-team --serious TEAM NAME "TEXT"   a problem only the user can decide: show it to them; the lead is told too
+#        herdr-team --solved TEAM NAME N ["HOW"] serious problem N is over
 #        herdr-team --done TEAM NAME [--open] [--step JOB] "SUMMARY"   write a finished task to the journal (or SUMMARY on stdin);
 #                                                --open: not finished, the user is clearing the session;
 #                                                --step: it was the agent's step of this job: run the check of its project
@@ -110,7 +113,19 @@ step_text() {
           "\nThis command first runs the check of your project, so give it a timeout of 600000: \($check)\nIf the check fails, nothing is recorded and the job stays at your step: fix the problem and run the command again. Don\u0027t weaken or skip the tests to get through."
         end' "$root/$1/jobs/$2.json"
 }
-# send TEAM NAME JOB TEXT: a message to an agent; what it can't take now is kept until its current turn ends
+# problems: $root/TEAM/problems/N.json, {id, ts, agent, text, solved: {ts, agent, text}}. Only the serious ones, those that the
+# user has to see: small ones an agent decides itself, the others go to the lead as ordinary messages.
+# open_problems TEAM [NAME]: the serious problems not solved yet, one JSON per line; with NAME: those of this agent, for the lead all
+open_problems() {
+  all=true
+  [ -z "$2" ] || is_lead "$1" "$2" || all=false
+  cat "$root/$1"/problems/*.json 2>/dev/null | jq -c --arg n "$2" --argjson all "$all" 'select(.solved == null and ($all or .agent == $n))'
+}
+# still_open TEAM NAME: tell an agent about them
+still_open() {
+  open_problems "$1" "$2" | jq -r --arg cmd "$self --solved $1 $2" '"Serious problem \(.id) of \"\(.agent)\" still waits for the user: \(.text | split("\n")[0])\nWhen it is over: \($cmd) \(.id) \"<how>\""'
+}
+# send TEAM NAME JOB TEXT: a message to an agent; what it can't take now is kept until its current turn ends. JOB is null outside a job
 send() {
   "$herdr" agent prompt "$2" "$4" </dev/null >/dev/null 2>&1 && return
   jq -cn --argjson job "$3" --arg text "$4" '{job: $job, text: $text}' >> "$root/$1/$2.pending.jsonl"
@@ -132,6 +147,57 @@ start_step() {
 case $1 in
 --teams)
   listing ""
+  exit 0
+  ;;
+--serious)
+  teammate "$2" "$3" || { echo "herdr-team: no agent \"$3\" in team \"$2\"" >&2; exit 1; }
+  [ $# -eq 4 ] && [ -n "$(printf '%s' "$4" | tr -d '[:space:]')" ] || { echo 'usage: herdr-team --serious TEAM NAME "TEXT"' >&2; exit 2; }
+  same=$(open_problems "$2" "$3" | jq -r --arg n "$3" --arg text "$4" 'select(.agent == $n and .text == $text) | .id' | head -n 1)
+  [ -z "$same" ] || { echo "This is serious problem $same already, it is in the team graph. End your turn and wait for the answer."; exit 0; }
+  mkdir -p "$root/$2/problems" || exit 1
+  id=1
+  until (set -C; : > "$root/$2/problems/$id.json") 2>/dev/null; do
+    [ -e "$root/$2/problems/$id.json" ] || { echo "herdr-team: cannot write to $root/$2/problems" >&2; exit 1; }
+    id=$((id + 1))
+  done
+  jq -n --argjson id "$id" --arg agent "$3" --arg text "$4" '{id: $id, ts: (now * 1000 | floor / 1000), agent: $agent, text: $text}' > "$root/$2/problems/$id.json" || exit 1
+  # Herdr exits with 0 also when it has shown nothing: the answer says why. Right after another notification it only has to wait
+  for _ in 1 2 3; do
+    why=$("$herdr" notification show "$2: $3 needs your decision" --body "$(printf '%s\n' "$4" | grep . | head -n 1 | cut -c1-200)" --sound request </dev/null 2>/dev/null |
+      jq -r '.result | if .shown then "shown" else .reason // empty end' 2>/dev/null)
+    [ "$why" = rate_limited ] || break
+    sleep "${HERDR_TEAM_NOTIFY_DELAY:-1.5}"
+  done
+  told="the user is told already"
+  if [ "$why" = shown ]; then echo "Serious problem $id: the user is told."
+  else
+    told="it is in the team graph, but the user got no notification: mention it when you talk to them"
+    echo "Serious problem $id is saved, but Herdr has not shown a notification (${why:-no answer}): the user sees it in the team graph."
+  fi
+  is_lead "$2" "$3" || send "$2" "$(head -n 1 "$root/$2/team.tsv" | cut -f1)" null "[from $3] Serious problem $id, $told. Don't report it again. If you can solve it without them, tell me how; else go on with what doesn't depend on it.
+
+$4"
+  echo "Tell the user the same in your answer, end your turn and wait for the decision. When it is over: $self --solved $2 $3 $id \"<how>\""
+  exit 0
+  ;;
+--solved)
+  teammate "$2" "$3" || { echo "herdr-team: no agent \"$3\" in team \"$2\"" >&2; exit 1; }
+  case $4 in "" | *[!0-9]*) echo 'usage: herdr-team --solved TEAM NAME N ["HOW"]' >&2; exit 2 ;; esac
+  f=$root/$2/problems/$4.json
+  [ -s "$f" ] || { echo "herdr-team: no serious problem $4 in team \"$2\"" >&2; exit 1; }
+  is_lead "$2" "$3" || [ "$(jq -r '.agent' "$f")" = "$3" ] || { echo "herdr-team: problem $4 is not yours: only its agent and the lead close it" >&2; exit 1; }
+  jq -e '.solved == null' "$f" >/dev/null || { echo "Serious problem $4 is solved already."; exit 0; }
+  jq --arg agent "$3" --arg text "$5" '.solved = {ts: (now * 1000 | floor / 1000), agent: $agent, text: $text}' "$f" > "$f.new" && mv "$f.new" "$f" || exit 1
+  echo "Serious problem $4 is solved."
+  exit 0
+  ;;
+--problems)
+  [ -f "$root/$2/team.tsv" ] || { echo "herdr-team: no such team: $2" >&2; exit 1; }
+  cat "$root/$2"/problems/*.json 2>/dev/null | jq -rs '
+    def at: strflocaltime("%Y-%m-%d %H:%M");
+    sort_by(.id) | ([.[] | select(.solved)][-10:] + [.[] | select(.solved | not)])
+    | if . == [] then "No serious problems." else .[]
+      | "\(if .solved then "✓" else "⚠" end) \(.id) · \(.ts | at) · \(.agent)\n\(.text)\(if .solved then "\nSolved \(.solved.ts | at) by \(.solved.agent)\(if .solved.text != "" then ": " + .solved.text else "" end)" else "" end)\n" end'
   exit 0
   ;;
 --done)
@@ -173,10 +239,10 @@ case $1 in
       end=$(tail -n 60 "$log" | cut -c1-400)
       printf 'herdr-team: not saved, the check failed (exit status %s): %s\n%s\n\nThe whole output: %s\n' "$status" "$check" "$end" "$log" >&2
       if [ $((failed % 3)) != 0 ]; then echo "The job stays at your step: fix the problem and run the same command again." >&2
-      elif is_lead "$team" "$name"; then echo "It has failed $failed times. If you don't know how to fix it, tell the user what is wrong and wait." >&2
+      elif is_lead "$team" "$name"; then echo "It has failed $failed times. If you don't know how to fix it, it is a serious problem: $self --serious $team $name \"<what is wrong>\"" >&2
       else
-        send "$team" "$(head -n 1 "$root/$team/team.tsv" | cut -f1)" "$step" "$(jq -r --arg check "$check" --arg end "$end" '
-          "[job \(.id), step \(.at + 1) of \(.steps | length - 1) is stuck] \(.title)\n\nThe check of \"\(.steps[.at].agent)\" has failed \(.steps[.at].failed) times: \($check)\n\($end)\n\nThe next step has not started. Find out what is wrong and write to \"\(.steps[.at].agent)\" how to go on. If the cause is in another project, have its agent fix it. If the team can\u0027t solve it, tell the user."' "$job")" >&2
+        send "$team" "$(head -n 1 "$root/$team/team.tsv" | cut -f1)" "$step" "$(jq -r --arg check "$check" --arg end "$end" --arg serious "$self --serious $team" '
+          "[job \(.id), step \(.at + 1) of \(.steps | length - 1) is stuck] \(.title)\n\nThe check of \"\(.steps[.at].agent)\" has failed \(.steps[.at].failed) times: \($check)\n\($end)\n\nThe next step has not started. Find out what is wrong and write to \"\(.steps[.at].agent)\" how to go on. If the cause is in another project, have its agent fix it. If the team can\u0027t solve it, it is a serious problem: \($serious) \(.steps[-1].agent) \"<what is wrong and what you need from the user>\""' "$job")" >&2
         echo "It has failed $failed times, so the lead is told. If you know how to fix it, go on; if not, end your turn and wait for the lead." >&2
       fi
       exit 1
@@ -198,6 +264,7 @@ case $1 in
       [ "$next" != "$lead" ] || [ "$name" != "$lead" ] || exit 0
     fi
   fi
+  [ -n "$open" ] || still_open "$team" "$name"
   if is_lead "$team" "$name" && [ -z "$open" ]; then echo "Saved to the team journal."
   else echo "Saved to the team journal. End your turn now: the session is cleared right after it."; fi
   exit 0
@@ -335,6 +402,7 @@ case $1 in
   for id in $(my_steps "$2" "$3"); do
     printf 'You have a step to finish. Go on with it when a message comes; if that message is this same step, it is one task, not two:\n%s\n\n' "$(step_text "$2" "$id")"
   done
+  still_open "$2" "$3"
   [ -s "$journal" ] || exit 0
   if is_lead "$2" "$3"; then
     echo "The latest finished tasks of your team (more: $self --journal $2):"
@@ -423,7 +491,7 @@ team_here() {
   done
 }
 
-case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --schedule TEAM | --clear TEAM NAME" >&2; exit 2 ;; esac
+case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --schedule TEAM | --clear TEAM NAME | --jobs TEAM | --stop-job TEAM JOB | --problems TEAM" >&2; exit 2 ;; esac
 if [ $# -gt 0 ]; then
   team=$1
   label=$(basename "$team" .txt)
@@ -495,10 +563,18 @@ EOF
   if [ "$1" = "$lead" ]; then
     cat <<EOF
 9. The user reports bugs and inaccuracies to you. First find the work in the journal, then forward the problem to the agent who did it: the user's words verbatim, the journal entry with its session id and the files to start with. If several agents took part, decide by their entries whose part it is. If the agent could not fix it, have it read the old session (rule 8) before the next attempt. When it is fixed, tell the user in brief.
-10. When a task needs several agents one after another, each building on the result of the one before, don't pass it along by messages: start a job with all its steps in order: $self --job $label $1 "<what the user asked for>" <name> "<task>" <name> "<task>" ... Each task says all its agent needs to know except the earlier results, which are added by themselves. When an agent finishes its step, the check of its project (tests, build) runs by itself; if it fails, the agent fixes the problem first. When it passes, you get a report and the next agent starts at once. The user doesn't check the steps, only the final result: the last step is yours, a check of the whole job. If an agent is stuck (you are told when its check has failed three times) or did the wrong thing, help it; if the plan itself is wrong, stop the job ($self --stop-job $label <job>) and start a new one. Jobs and where they are: $self --jobs $label. Parts that don't depend on each other go out as ordinary messages, at the same time.
+10. When a task needs several agents one after another, each building on the result of the one before, don't pass it along by messages: start a job with all its steps in order: $self --job $label $1 "<what the user asked for>" <name> "<task>" <name> "<task>" ... Each task says all its agent needs to know except the earlier results, which are added by themselves. When an agent finishes its step, the check of its project (tests, build) runs by itself; if it fails, the agent fixes the problem first. When it passes, you get a report and the next agent starts at once. The user doesn't check the steps, only the final result: the last step is yours, a check of the whole job. If an agent is stuck (you are told when its check has failed three times) or did the wrong thing, help it; if the team can't get it going, it is a serious problem (see below); if the plan itself is wrong, stop the job ($self --stop-job $label <job>) and start a new one. Jobs and where they are: $self --jobs $label. Parts that don't depend on each other go out as ordinary messages, at the same time.
 EOF
   fi
+  if [ "$1" = "$lead" ]; then middle="It is yours to decide, also when a teammate brings it to you: answer with a decision or a next attempt, have another agent help, look into it yourself. Tell the user about it in the final result."
+  else middle="Write to the lead \"$lead\" (\"[from $1, reply needed]\"): what is wrong, what you have tried, what you suggest; go on when the answer comes."; fi
   cat <<EOF
+
+When something is wrong or unclear, first decide how serious it is. The user sees only the serious problems:
+- Small: you can fix it, or any sensible choice will do and is easy to change later. Decide yourself, don't ask anyone; name the choice in the result.
+- Medium: you can't solve it alone, or the choice concerns other projects. $middle
+- Serious: only the user can decide. Data may be lost or something can't be undone; secrets or access are at risk; it costs money or touches production; an access or a key is needed that only the user has; what the user asked for turns out impossible or has to be changed; or the lead has tried and the team can't solve it. Run $self --serious $label $1 "<what is wrong, what it leads to, what the user has to decide and what you suggest>": the first line has to make sense by itself, it is the notification. Then don't touch what it is about until the user answers. If it can wait and you are not the lead, treat it as medium: the lead may know the answer.
+When it is over, whoever got the user's answer passes it on to those who need it and runs $self --solved $label $1 <number> "<how>". If the user is talking with you right now, just ask them here instead of all this.
 
 How to message an agent (Bash command):
   herdr agent prompt <name> "[from $1] <text>"
@@ -539,7 +615,8 @@ printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
     if $leads_team; then printf '%s\n' "$leads" | cut -f2; fi; } | grep . |
     jq -R . | jq -cs --argjson lead "$leads_team" --arg self "$self" --arg team "$label" --arg me "$name" --arg sl "$status_line" \
       '{permissions: {allow: ([.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"]
-           + ["Bash(\($self) --done \($team) \($me):*)", "Bash(\($self) --journal \($team):*)", "Bash(\($self) --session:*)"]
+           + ["Bash(\($self) --done \($team) \($me):*)", "Bash(\($self) --journal \($team):*)", "Bash(\($self) --session:*)",
+              "Bash(\($self) --serious \($team) \($me):*)", "Bash(\($self) --solved \($team) \($me):*)", "Bash(\($self) --problems \($team))"]
            + if $lead then ["Bash(\($self) --teams)", "Bash(\($self) --job \($team) \($me):*)", "Bash(\($self) --jobs \($team))", "Bash(\($self) --stop-job \($team):*)"] else [] end)},
         hooks: {
           SessionStart: [{matcher: "startup|clear", hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-start \($team | @sh) \($me | @sh)"}]}],

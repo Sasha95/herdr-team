@@ -138,7 +138,7 @@ worker  ~/app/worker  Background jobs: queues, scheduled tasks, emails
 
 It runs in the member's folder with `CI=true`; exit status 0 means it passed. A project with no `package.json` scripts and no `check:` line has no automatic check, only the agent's own word. A check has to fit into 10 minutes, the longest that Claude Code lets a command run by default.
 
-**If an agent can't fix it**, the lead is told after every third failed check, with the end of the output, and helps: explains, or has another agent fix the cause. If the team can't solve it, the lead tells you. Until then the job stands still.
+**If an agent can't fix it**, the lead is told after every third failed check, with the end of the output, and helps: explains, or has another agent fix the cause. If the team can't solve it, it becomes a [serious problem](#problems-you-see-only-the-serious-ones) and reaches you. Until then the job stands still.
 
 If an agent can't take its step at that moment (it waits for your decision or is not running), it gets it when its next turn ends. After a clearing the new session knows its step too.
 
@@ -148,6 +148,27 @@ herdr-team --stop-job app 3   # the next steps don't start, the agent at work is
 ```
 
 The steps of a job go strictly one after another. The lead hands out independent parts by ordinary messages, so they run at the same time. The messages of a job are sent by the script, so the graph does not draw them as arrows; finished steps are in its feed. The jobs are kept in `~/.local/state/herdr-team/<team>/jobs/`, the checks from the team file in `checks.tsv` next to it.
+
+### Problems: you see only the serious ones
+
+Before asking anyone, an agent decides how serious the problem is:
+
+| Level | What it is | Who decides |
+|---|---|---|
+| small | the agent can fix it, or any sensible choice will do | the agent itself; the choice is named in the result |
+| medium | the agent can't solve it alone, or it concerns other projects | the lead, by an ordinary message; you read about it in the final result |
+| serious | data may be lost, something can't be undone, secrets, money, production, an access only you have, the task has to be changed, or the team has tried and can't solve it | you |
+
+For a serious one the agent runs `herdr-team --serious`. You get a herdr notification with a sound, and the first line of the problem stays in red at the top of the team graph until it is solved; a click opens it in full. The agent is shown as `needs input` and waits. Answer it in its pane or with `m` in the graph. The lead is told too and helps if it can. A member goes to you directly only when it is urgent, otherwise through the lead.
+
+A step of a [job](#jobs-one-step-after-another) whose check keeps failing goes the same way: first the agent, after three failures the lead, and you only if the team can't solve it.
+
+```bash
+herdr-team --problems app                      # what waits for you, and the latest ten solved
+herdr-team --solved app web 3 "key revoked"    # agents do it themselves after your answer
+```
+
+How the notification looks is set in herdr (`[ui.toast]` in `config.toml`); with `delivery = "off"` the problem is only in the graph. Questions of Claude Code itself, such as a permission for a command, still come to you as before. The level is the agent's own judgment, by the rules in its prompt. The problems are kept in `~/.local/state/herdr-team/<team>/problems/`.
 
 ### Journal and clean sessions
 
@@ -213,7 +234,7 @@ To start the next agent when another one finishes its part of a task, no schedul
 
 ### Permissions
 
-Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, read the journal of its team and the sessions named in the journals. The lead may also write to the leads of other teams, list the teams (`herdr-team --teams`), and start and stop jobs. An agent that finishes a step of a job runs the check of its project without confirmation: the command comes from your team file or from the project's `package.json`, never from another agent's message. The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
+Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, report serious problems, read the journal of its team and the sessions named in the journals. The lead may also write to the leads of other teams, list the teams (`herdr-team --teams`), and start and stop jobs. An agent that finishes a step of a job runs the check of its project without confirmation: the command comes from your team file or from the project's `package.json`, never from another agent's message. The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
 
 > ⚠️ An agent carries out its teammates' messages without your confirmation. A harmful instruction that reaches one agent (for example, from a web page) can spread to the others.
 
@@ -302,7 +323,7 @@ In this example, `api` has finished its task and its session is cleared, `web` w
 | State | Color | Meaning |
 |---|---|---|
 | `working` | green, shimmering | works on a task |
-| `needs input` | yellow, blinking | waits for your decision |
+| `needs input` | yellow, blinking | waits for your decision, also about a serious problem |
 | `waiting` | blue | ended its turn and waits for another agent: below is for whom and since when |
 | `stuck` | red, blinking | waits for over a minute, and nobody it depends on is working: they wait for each other, or the answer was forgotten; the graph [reminds](#reminders) the one it depends on |
 | `cleared` | teal, ✓ | recorded its task and its session is cleared: below is the first line of the summary |

@@ -29,6 +29,12 @@ case "$1 $2" in
     elif [ -f '${home}/busy' ]; then echo '{"result":{"type":"agent_started"}}'
     else touch '${home}/busy'; echo '{"error":{"code":"agent_pane_busy"}}'; fi ;;
   "agent prompt") if [ "$3" = "$(cat '${home}/blocked' 2>/dev/null)" ]; then echo '{"error":{"code":"agent_blocked"}}'; exit 1; fi ;;
+  "notification show") # exit status 0 also when nothing is shown
+    if [ -f '${home}/old' ]; then exit 2; fi
+    why=$(cat '${home}/toast' 2>/dev/null || echo shown)
+    [ "$why" = shown ] && shown=true || shown=false
+    [ -f '${home}/always' ] || rm -f '${home}/toast'
+    echo '{"result":{"reason":"'$why'","shown":'$shown'}}' ;;
   "agent get") printf '{"result":{"agent":{"agent_status":"%s"}}}' "$(cat '${home}/status' 2>/dev/null || echo idle)" ;;
 esac
 `,
@@ -38,7 +44,7 @@ esac
     execFileSync("sh", [self, ...args], {
       env: {
         ...process.env, HOME: home, XDG_STATE_HOME: path.join(home, "state"), HERDR_BIN_PATH: fake, TZ: "UTC",
-        CLAUDE_CONFIG_DIR: "", CLAUDE_CODE_SESSION_ID: "", HERDR_TEAM_CLEAR_DELAY: "0", ...extra,
+        CLAUDE_CONFIG_DIR: "", CLAUDE_CODE_SESSION_ID: "", HERDR_TEAM_CLEAR_DELAY: "0", HERDR_TEAM_NOTIFY_DELAY: "0", ...extra,
       },
       cwd,
       input,
@@ -61,7 +67,8 @@ const lines = (out) => out.trim().split("\n").sort();
 
 const app = "# name path role\nweb  ~/web   Next.js frontend: pages,  components\n\napi  ~/api   Node.js API\nworker ~/worker Background jobs\n";
 const may = (...names) => names.flatMap((n) => [`Bash(herdr agent prompt ${n}:*)`, `Bash(herdr agent wait ${n}:*)`]);
-const own = (team, name) => [`Bash(${self} --done ${team} ${name}:*)`, `Bash(${self} --journal ${team}:*)`, `Bash(${self} --session:*)`];
+const own = (team, name) => [`Bash(${self} --done ${team} ${name}:*)`, `Bash(${self} --journal ${team}:*)`, `Bash(${self} --session:*)`,
+  `Bash(${self} --serious ${team} ${name}:*)`, `Bash(${self} --solved ${team} ${name}:*)`, `Bash(${self} --problems ${team})`];
 const leads = (team, name) => [`Bash(${self} --teams)`, `Bash(${self} --job ${team} ${name}:*)`, `Bash(${self} --jobs ${team})`, `Bash(${self} --stop-job ${team}:*)`];
 
 test("starts missing teammates with team rules, leaves running ones alone, opens the graph by the lead", () => {
@@ -516,7 +523,7 @@ test("a job goes on only after the check of the project passes; after three fail
   assert.match(done("api"), /failed 3 times, so the lead is told/);
   const told = prompts();
   assert.strictEqual(told.length, 1);
-  assert.match(told[0], /^agent prompt web \[job 1, step 1 of 2 is stuck\] Export\n[^]*broken[^]*The next step has not started/);
+  assert.match(told[0], /^agent prompt web \[job 1, step 1 of 2 is stuck\] Export\n[^]*broken[^]*The next step has not started[^]*--serious app web "/);
   assert.throws(() => read("app", "journal.jsonl"));
 
   fs.writeFileSync(path.join(home, "api", "ok"), "");
@@ -533,4 +540,62 @@ test("a job goes on only after the check of the project passes; after three fail
   run("--job", "app", "web", "Two", "api", "Endpoint");
   assert.match(prompts()[0], /timeout of 600000: npm run test\n/);
   assert.ok(fs.existsSync(state("app", "jobs", "1.log")));
+});
+
+test("a serious problem reaches the user and the lead, and stays open until it is solved", () => {
+  const { home, run, runIn, teamFile } = setup();
+  run(teamFile("app", app));
+  const calls = () => {
+    const file = path.join(home, "calls");
+    const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+    fs.rmSync(file, { force: true });
+    return text;
+  };
+  const start = (name) => runIn('{"source":"clear","session_id":"s"}', {}, "--hook-start", "app", name);
+  calls();
+  assert.strictEqual(run("--problems", "app"), "No serious problems.\n");
+  const text = "The `key` is in git\nRevoke it?";
+  assert.match(run("--serious", "app", "api", text), /^Serious problem 1: the user is told\.\n[^]*--solved app api 1 "<how>"\n$/);
+  let out = calls();
+  assert.match(out, /^notification show app: api needs your decision --body The `key` is in git --sound request\n/);
+  assert.match(out, /\nagent prompt web \[from api\] Serious problem 1, the user is told already[^]*Revoke it\?\n$/);
+  assert.match(run("--serious", "app", "api", text), /This is serious problem 1 already/); // once
+  assert.strictEqual(calls(), "");
+
+  // the lead's own: nobody else to tell; an older herdr has no notifications
+  fs.writeFileSync(path.join(home, "old"), "");
+  assert.match(run("--serious", "app", "web", "Needs a paid plan"), /problem 2 is saved, but Herdr has not shown a notification \(no answer\)/);
+  assert.ok(!calls().includes("agent prompt"));
+
+  // a new session and a finished task remember it: an agent its own, the lead all of them
+  assert.match(start("api"), /^Serious problem 1 of "api" still waits for the user: The `key` is in git\n/);
+  assert.match(start("web"), /problem 1 of "api"[^]*problem 2 of "web"/);
+  assert.strictEqual(start("worker"), "");
+  assert.match(run("--done", "app", "api", "Removed the key"), /problem 1 of "api" still waits[^]*End your turn now/);
+
+  assert.throws(() => run("--solved", "app", "worker", "1"), /not yours/);
+  assert.throws(() => run("--solved", "app", "web", "../1"), /usage/);
+  assert.throws(() => run("--solved", "app", "web", "7"), /no serious problem 7/);
+  assert.strictEqual(run("--solved", "app", "web", "1", "revoked"), "Serious problem 1 is solved.\n");
+  assert.strictEqual(run("--solved", "app", "api", "1"), "Serious problem 1 is solved already.\n");
+  assert.match(run("--problems", "app"), /^✓ 1 · [^\n]* · api\nThe `key` is in git\nRevoke it\?\nSolved [^\n]* by web: revoked\n\n⚠ 2 · [^\n]* · web\nNeeds a paid plan\n\n$/);
+  // right after another one Herdr shows nothing for a moment: tried again, and never called shown when it was not
+  fs.rmSync(path.join(home, "old"));
+  calls();
+  const toast = (why) => fs.writeFileSync(path.join(home, "toast"), why);
+  const shows = () => calls().match(/^notification show/gm).length;
+  toast("rate_limited");
+  assert.match(run("--serious", "app", "web", "Third"), /problem 3: the user is told/);
+  assert.strictEqual(shows(), 2);
+  fs.writeFileSync(path.join(home, "always"), "");
+  toast("rate_limited");
+  assert.match(run("--serious", "app", "web", "Fourth"), /problem 4 is saved, but Herdr has not shown a notification \(rate_limited\)/);
+  assert.strictEqual(shows(), 3);
+  toast("disabled");
+  assert.match(run("--serious", "app", "web", "Fifth"), /\(disabled\)/);
+  assert.strictEqual(shows(), 1);
+  run("--serious", "app", "api", "Sixth");
+  assert.match(calls(), /agent prompt web \[from api\] Serious problem 6, it is in the team graph, but the user got no notification/);
+  assert.throws(() => run("--serious", "app", "nobody", "x"), /no agent "nobody"/);
+  assert.throws(() => run("--serious", "app", "api", " "), /usage/);
 });

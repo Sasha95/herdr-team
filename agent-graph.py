@@ -453,6 +453,37 @@ class Feed:
         return new
 
 
+class Problems:
+    """The serious problems of the team, <team>/problems/<n>.json, written by herdr-team --serious and --solved."""
+
+    def __init__(self, team):
+        self.pattern, self.mtimes, self.read_at, self.events = os.path.join(TEAMS, glob.escape(team), "problems", "*.json"), {}, 0, []
+
+    def poll(self, now):
+        """Read again what has changed, at most once a second. Returns the changed ones."""
+        if 0 <= now - self.read_at < 1:
+            return []
+        self.read_at, new = now, []
+        for path in glob.glob(self.pattern):
+            try:
+                mtime = os.stat(path).st_mtime_ns
+                if self.mtimes.get(path) == mtime:
+                    continue
+                with open(path, encoding="utf-8") as f:
+                    p = json.load(f)
+                e = {"ts": p["ts"], "from": p["agent"], "to": "you", "text": p["text"], "problem": p["id"], "solved": p.get("solved")}
+            except (OSError, ValueError, KeyError, TypeError):  # being written right now
+                continue
+            self.mtimes[path] = mtime
+            new.append(e)
+        changed = {e["problem"] for e in new}
+        self.events = sorted([e for e in self.events if e["problem"] not in changed] + new, key=lambda e: e["ts"])
+        return new
+
+    def open(self):
+        return [e for e in self.events if not e["solved"]]
+
+
 class Agents(threading.Thread):
     """Live agent states, polled off the frame loop (one herdr call takes a few hundred ms)."""
 
@@ -589,6 +620,8 @@ class View:
         self.node = {n: n for n in self.names}  # agent -> its node; agents of another team share the node "@team"
         self.guests = {}  # "@team" -> its agents that talked to this team, in order of appearance
         self.last = {}  # "@team" -> time of its latest message with this team
+        self.problems = Problems(team)
+        self.problems.poll(time.time())
         self.feed = Feed(log_path(team))
         self.journal = Feed(os.path.join(TEAMS, team, "journal.jsonl"))
         self.journal.poll()
@@ -599,7 +632,7 @@ class View:
         self.checked, self.sending = 0, None
         for e in self.feed.poll():  # history: shown in the feed, no packets
             self.place(e)
-        self.items = self.merged()  # the feed on screen: messages and finished tasks by time
+        self.items = self.everything()  # the feed on screen: messages and finished tasks by time
         self.agents = Agents()
         if poll_agents:
             self.agents.start()
@@ -725,7 +758,7 @@ class View:
         return (self.agents.by_name.get(name) or {}).get("agent_status")
 
     def click(self, x, y):
-        """On an agent: picks it. On another team: its latest message. On a line of the feed: that line."""
+        """On an agent: picks it. On the serious problem at the top: opens it. On another team: its latest message. On a line of the feed: that line."""
         if self.modal:
             self.modal = False
             return
@@ -733,7 +766,9 @@ class View:
         if node in self.names:
             self.picked, self.sel = node, None
             return
-        if node:
+        if y == 1 and time.time() >= self.notice[1] and self.problems.open():
+            hit = self.items.index(self.problems.open()[0])
+        elif node:
             hit = next((i for i in range(len(self.items) - 1, -1, -1)
                         if node in (self.node.get(self.items[i]["from"]), self.node.get(self.items[i]["to"]))), None)
         else:
@@ -757,6 +792,9 @@ class View:
         self.later(f"opening the changes of {name}…", work)
 
     # state
+    def everything(self):
+        return sorted(self.merged() + self.problems.events, key=lambda e: e["ts"])
+
     def place(self, e):
         """Give an agent of another team a node: one per team; remember when that team last talked."""
         for side in ("from", "to"):
@@ -798,7 +836,9 @@ class View:
         """Key of STATUS: what Herdr says, and for an agent that ended its turn also why it is quiet."""
         def herdr(n):
             a = self.agents.by_name.get(n)
-            return (a.get("agent_status") or "unknown") if a else "offline"
+            st = (a.get("agent_status") or "unknown") if a else "offline"
+            return "blocked" if st in ("idle", "done") and n in asks else st
+        asks = {e["from"] for e in self.problems.open()}  # has told the user about a serious problem: waits for the decision
         st = herdr(name)
         if st not in ("idle", "done"):
             return st
@@ -897,6 +937,7 @@ class View:
                                 "text": f"not delivered: {problem}" if problem else text}, ensure_ascii=False) + "\n")
 
     def tick(self, now):
+        problems = self.problems.poll(now)
         picked = self.items[self.sel] if self.sel is not None and self.sel < len(self.items) else None
         new = self.feed.poll()
         done = self.journal.poll() + self.reminders.poll()
@@ -908,10 +949,11 @@ class View:
             a, b = self.node[e["from"]], self.node[e["to"]]
             if a != b:
                 self.packets.append({"a": a, "b": b, "t0": now, "text": clean(e["text"])})
-        if new or done:
-            self.items = self.merged()
+        if new or done or problems:
+            self.items = self.everything()
             if self.sel is not None:  # keep the picked line picked
-                self.sel = next((i for i, e in enumerate(self.items) if e is picked), 0)
+                self.sel = next((i for i, e in enumerate(self.items) if e is picked or picked and "problem" in e
+                                 and e["problem"] == picked.get("problem")), 0)
         self.packets = [p for p in self.packets if now - p["t0"] < max(LABEL_S, FLY + FLASH_S)]
 
     def layout(self, w, gy0, gy1, now):
@@ -1037,6 +1079,11 @@ class View:
         cv.put(w - len(info) - 1, 0, info, DIM)
         if now < self.notice[1]:
             cv.put(3, 1, cut(self.notice[0], w - 4), STATUS["blocked"][2])
+        elif self.problems.open():  # stays until it is solved; a click opens it
+            first, *more = self.problems.open()
+            text = f"⚠ {first['from']}: {clean(first['text'])}"
+            more = f" (+{len(more)})" if more else ""
+            cv.put(3, 1, cut(text, w - 4 - len(more)) + more, STATUS["stuck"][2], True)
 
     def draw_node(self, cv, name, box, now, st, waits):
         x, y, bw, bh = box
@@ -1157,6 +1204,11 @@ class View:
         self.draw_changes(cv, x + 2, y + 4, inner, first)
         self.draw_ctx(cv, x + 2, y + 5, inner, first)
 
+    def target_color(self, e):
+        if "problem" in e:
+            return STATUS["cleared" if e["solved"] else "stuck"][2]
+        return STATUS["cleared"][2] if e.get("done") else self.color.get(e["to"], SUB)
+
     def draw_feed(self, cv, w, fy, h, now):
         title = " messages, ✓ finished tasks "
         cv.put(0, fy, "──" + title + "─" * max(0, w - len(title) - 2), FAINT)
@@ -1179,13 +1231,13 @@ class View:
         for r, e in enumerate(ev[self.top:self.top + cap]):
             yy, picked = fy + 1 + r * per, self.top + r == self.sel
             self.rows.append((yy, yy + per - 1, self.top + r))
-            cf, ct = self.color.get(e["from"], SUB), STATUS["cleared"][2] if e.get("done") else self.color.get(e["to"], SUB)
+            cf, ct = self.color.get(e["from"], SUB), self.target_color(e)
             age = now - e.get("_seen", 0)
             cv.put(0, yy, "›" if picked else " ", WHITE, True)
             cv.put(2, yy, datetime.fromtimestamp(e["ts"]).strftime("%H:%M:%S"), TEXT if picked else DIM)
             x = 12
             cv.put(x, yy, cut(e["from"], nw).rjust(nw), cf, True)
-            cv.put(x + nw + 1, yy, " ◌" if e.get("open") else " ✓" if e.get("done") else "━▶", ct if e.get("done") else mix(cf, ct, 0.5))
+            cv.put(x + nw + 1, yy, " ◌" if e.get("open") else " ✓" if e.get("done") or e.get("solved") else " ⚠" if "problem" in e else "━▶", ct if e.get("done") or "problem" in e else mix(cf, ct, 0.5))
             cv.put(x + nw + 4, yy, cut(("open" if e.get("open") else "done") if e.get("done") else e["to"], nw).ljust(nw), ct, True)
             x += 2 * nw + 6
             if per == 2:
@@ -1258,6 +1310,8 @@ class View:
         lines = []
         for para in str(e["text"]).splitlines() or [""]:
             lines += [clean(s, keep_spaces=True) for s in textwrap.wrap(para, inner)] or [""]
+        if e.get("solved"):
+            lines += [""] + textwrap.wrap(clean(f"Solved by {e['solved'].get('agent')}: {e['solved'].get('text') or 'no details'}"), inner)
         if e.get("done"):
             lines += [""] + textwrap.wrap(clean(" · ".join(x for x in (
                 f"⎇ {e['branch']}" if e.get("branch") else "", f"session {e['session']}" if e.get("session") else "") if x)), inner)
@@ -1265,10 +1319,10 @@ class View:
         room = mh - 5
         self.mscroll = min(self.mscroll, max(0, len(lines) - room))
         x0, y0 = (w - mw) // 2, (h - mh) // 2
-        cf, ct = self.color.get(e["from"], SUB), STATUS["cleared"][2] if e.get("done") else self.color.get(e["to"], SUB)
+        cf, ct = self.color.get(e["from"], SUB), self.target_color(e)
         cv.box(x0, y0, mw, mh, cf)
         cv.put(x0 + 2, y0 + 1, e["from"], cf, True)
-        cv.put(x0 + 3 + len(e["from"]), y0 + 1, " ◌" if e.get("open") else " ✓" if e.get("done") else "━▶", ct if e.get("done") else mix(cf, ct, 0.5))
+        cv.put(x0 + 3 + len(e["from"]), y0 + 1, " ◌" if e.get("open") else " ✓" if e.get("done") or e.get("solved") else " ⚠" if "problem" in e else "━▶", ct if e.get("done") or "problem" in e else mix(cf, ct, 0.5))
         cv.put(x0 + 6 + len(e["from"]), y0 + 1, ("still open, " + ("compacted" if e["open"] == "compacted" else "cleared by you") if e.get("open") else "done") if e.get("done") else e["to"], ct, True)
         stamp = datetime.fromtimestamp(e["ts"]).strftime("%d.%m %H:%M:%S")
         cv.put(x0 + mw - 2 - len(stamp), y0 + 1, stamp, DIM)
@@ -1508,7 +1562,7 @@ def selftest():
         assert "t-b" in v.waits()
         v.journal.events.append({**journal, "from": "t-b", "to": "journal", "done": True})
         assert "t-b" in v.waits()
-        v.items = v.merged()
+        v.items = v.everything()
         assert re.search(r"t-b +◌ open +which one\?", frame(later))
         v.journal.events.pop()
         ask("t-a", "t-b", "that one", "")
@@ -1527,6 +1581,27 @@ def selftest():
         assert v.modal and "session s-1" in frame(later) and "⎇ main@1" in frame(later)
         v.key((0, 0))
         assert not v.modal
+        # a serious problem: at the top until it is solved, its agent waits for the user, so whoever waits for it is not stuck
+        os.makedirs(os.path.join(TEAMS, "t", "problems"))
+        problem = {"id": 1, "ts": time.time() + 0.3, "agent": "t-a", "text": "The key has leaked\nRevoke it?"}
+
+        def write(p):
+            with open(os.path.join(TEAMS, "t", "problems", "1.json"), "w") as f:
+                json.dump(p, f)
+        write(problem)
+        v.sel, shown = None, frame(later + 2)
+        assert "⚠ t-a: The key has leaked" in shown.splitlines()[0] + shown and re.search(r"t-a +⚠ you", shown)
+        assert states(later) == ["waiting", "blocked", "cleared"], states(later)
+        assert owes(later) == {}  # no reminder either: it is the user's turn
+        v.notice = ("", 0)
+        v.key((5, 1))
+        assert v.modal and "Revoke it?" in frame(later + 2)
+        write({**problem, "solved": {"ts": 1, "agent": "t-lead", "text": "revoked"}})
+        shown = frame(later + 4)
+        assert v.modal and v.items[v.sel]["problem"] == 1 and "Solved by t-lead: revoked" in shown and "⚠ t-a" not in shown
+        assert states(later) == ["stuck", "done", "cleared"] and owes(later) == {"t-a": ["t-lead"]}
+        v.key("\x1b")
+        v.sel = None
         # a click on an agent only picks it, then d asks Herdr for the window with the diff of the folder it works in
         repo, calls, said = os.path.join(tmp, "repo"), [], {"out": '{"result":{"type":"ok"}}', "code": 0}
         subprocess.run(f"git init -q -b main {repo} && git -C {repo} -c user.name=t -c user.email=t commit -qm i --allow-empty",
