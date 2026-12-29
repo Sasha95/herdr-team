@@ -438,7 +438,7 @@ test("a job: a finished step is reported to the lead and starts the next one, th
   out = sent();
   assert.deepStrictEqual(out.map((m) => m[0]), ["web"]); // one message, not a report and the check
   assert.match(out[0][1], /^\[job 1, final check\] [^\n]*\n\nAll the steps are finished\. Check the result as a whole[^]*- worker: Job export-csv[^]*- api: POST \/exports[^]*--done app web --step 1/);
-  assert.strictEqual(run("--done", "app", "web", "--step", "1", "Works"), "Job 1 is finished.\nSaved to the team journal.\n");
+  assert.match(run("--done", "app", "web", "--step", "1", "Works"), /^Job 1 is finished\. Now tell the user the final result in one message: [^\n]*\nSaved to the team journal\.\n$/);
   assert.match(run("--jobs", "app"), /^job 1 · finished: /);
   run("--done", "app", "web", "Something else"); // no step to finish any more
   assert.deepStrictEqual(sent(), []);
@@ -457,7 +457,7 @@ test("a job: a finished step is reported to the lead and starts the next one, th
   out = sent();
   assert.deepStrictEqual(out.map((m) => m[0]), ["web"]);
   assert.match(out[0][1], /^\[job 2, final check\] Two\n\nYour step, in your own words:\nLook at\nall of it\n\nIt is the last one\. After it check the result as a whole[^]*- web: Drawn\n- api: Served\n/);
-  assert.strictEqual(run("--done", "app", "web", "--step", "2", "Fine"), "Job 2 is finished.\nSaved to the team journal.\n");
+  assert.match(run("--done", "app", "web", "--step", "2", "Fine"), /^Job 2 is finished\./);
   assert.deepStrictEqual(sent(), []);
 });
 

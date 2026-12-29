@@ -106,7 +106,7 @@ step_text() {
         else "" end
       + (if $i > 0 then "\n\nWhat was done before:" + ([.steps[:$i][] | "\n- \(.agent): \(.result)"] | join("")) else "" end)
       + if $i == $n then
-          "\n\nWhen all of it works, tell the user the final result, then record it with the last command of the turn: "
+          "\n\nWhen all of it works, record it with the last command of the turn, the message to the user comes after it: "
         else
           "\n\nThe next step builds on yours, so check your part first. If you can\u0027t finish it, or what was done before is wrong, don\u0027t record it: \(if $lead then "settle it with the agent whose part it is; if the team can\u0027t, tell the user" else "write to the lead \"\(.steps[$n].agent)\" and wait" end). When it is finished, \(if $lead then "record it with the last command of the turn:" else "don\u0027t hand it over or report to anyone yourself: record it with the last command of the turn, the lead is told and" end) the next step starts by itself. In the summary give what the next agent needs (contract, paths): "
         end
@@ -257,7 +257,7 @@ $4"
     change_job "$team" "$step" '.steps[.at].result = $text | .at += 1' --arg text "$text" || exit 1
     lead=$(head -n 1 "$root/$team/team.tsv" | cut -f1)
     next=$(jq -r '.steps[.at].agent // empty' "$job")
-    if [ -z "$next" ]; then echo "Job $step is finished."
+    if [ -z "$next" ]; then echo "Job $step is finished. Now tell the user the final result in one message: what is done, where to see it, how it was checked. They have not followed the steps."
     else
       # the lead follows the job; when the next step is its own, that message says it all
       [ "$next" = "$lead" ] || [ "$name" = "$lead" ] || send "$team" "$lead" "$step" "$(jq -r --arg me "$name" '
