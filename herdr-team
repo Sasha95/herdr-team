@@ -108,7 +108,7 @@ step_text() {
       + if $i == $n then
           "\n\nWhen all of it works, tell the user the final result, then record it with the last command of the turn: "
         else
-          "\n\nThe next step builds on yours, so check your part first. If you can\u0027t finish it, or what was done before is wrong, don\u0027t record it: \(if $lead then "settle it with the agent whose part it is; if the team can\u0027t, tell the user" else "write to the lead \"\(.steps[$n].agent)\" and wait" end). When it is finished, \(if $lead then "record it with the last command of the turn:" else "don\u0027t hand it over or report to anyone yourself: record it with the last command of the turn, the lead is told and" end) the next step starts by itself. In the summary give what the next agent needs (contract, paths): "
+          "\n\nThe next step builds on yours, so check your part first. If you can\u0027t finish it, or what was done before is wrong, don\u0027t record it: \(if $lead then "settle it with the agent whose part it is; if the team can\u0027t, it is a serious problem" else "write to the lead \"\(.steps[$n].agent)\" and wait" end). When it is finished, \(if $lead then "record it with the last command of the turn:" else "don\u0027t hand it over or report to anyone yourself: record it with the last command of the turn, the lead is told and" end) the next step starts by itself. In the summary give what the next agent needs (contract, paths): "
         end
       + "\($self) --done \($team) \($s.agent) --step \(.id) \"<summary>\""
       + if $check == "" then "" else
@@ -577,7 +577,7 @@ When something is wrong or unclear, first decide how serious it is. The user see
 - Small: you can fix it, or any sensible choice will do and is easy to change later. Decide yourself, don't ask anyone; name the choice in the result.
 - Medium: you can't solve it alone, or the choice concerns other projects. $middle
 - Serious: only the user can decide. Data may be lost or something can't be undone; secrets or access are at risk; it costs money or touches production; an access or a key is needed that only the user has; what the user asked for turns out impossible or has to be changed; or the lead has tried and the team can't solve it. Run $self --serious $label $1 "<what is wrong, what it leads to, what the user has to decide and what you suggest>": the first line has to make sense by itself, it is the notification. Then don't touch what it is about until the user answers. If it can wait and you are not the lead, treat it as medium: the lead may know the answer.
-When it is over, whoever got the user's answer passes it on to those who need it and runs $self --solved $label $1 <number> "<how>". If the user is talking with you right now, just ask them here instead of all this.
+When it is over, whoever got the user's answer passes it on to those who need it and runs $self --solved $label $1 <number> "<how>". Run --serious also when the user has written to you a minute ago: they may not be looking any more. Only if your question is about what the user has just asked you for, and you ask it back at once, before any work, ask it here without the command.
 
 How to message an agent (Bash command):
   herdr agent prompt <name> "[from $1] <text>"
