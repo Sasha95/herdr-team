@@ -497,6 +497,7 @@ team_here() {
 case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --schedule TEAM | --clear TEAM NAME | --jobs TEAM | --stop-job TEAM JOB | --problems TEAM" >&2; exit 2 ;; esac
 if [ $# -gt 0 ]; then
   team=$1
+  case $team in *.schedule.txt) echo "herdr-team: $team is the schedule of a team, start the team by its own file" >&2; exit 2 ;; esac
   label=$(basename "$team" .txt)
 else
   folder=$(pwd -P)

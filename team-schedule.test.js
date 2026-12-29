@@ -74,7 +74,7 @@ test("the clock: once a time, late on the same day only, not for a time before t
   const at = (task, last, now) => py(`from datetime import datetime
 ts = lambda x: datetime.fromisoformat(x).timestamp()
 t = s.parse("web ${task} x", ["web"])[0][0]
-print(s.due(t, {"last": ts("${last}"), "given": []}, ts("${now}"), {}, set()) is not None)`).trim() === "True";
+print(s.due(t, {"last": ts("${last}"), "given": []}, ts("${now}"), {}, set())[0])`).trim() === "True";
   // 2026-12-28 is a Monday
   assert.ok(!at("daily 09:00", "2026-12-27T09:00:05", "2026-12-28T08:59:59"));
   assert.ok(at("daily 09:00", "2026-12-27T09:00:05", "2026-12-28T09:00:00"));
@@ -111,9 +111,15 @@ test("the background process: a due task waits for a free agent, is given once, 
     assert.strictEqual(prompts().length, 1);
     assert.ok(prompts()[0].startsWith(`web\n[scheduled task, daily 00:00] Run npm audit\n\nThe user has set up this task in advance, in ${file}.`));
     assert.match(show(), /web · daily 00:00 · last: \d{4}-\d\d-\d\d \d\d:\d\d · next: \w+ 00:00\nRun npm audit\n$/);
+    assert.strictEqual(out.match(/line 2/), null);
 
     fs.appendFileSync(file, "nonsense\n"); // edits are seen at once
     await until("the error", () => out.includes("line 2: write AGENT WHEN TASK"));
+    fs.renameSync(file, file + "~"); // an editor saves it: for a moment there is no file
+    await new Promise((r) => setTimeout(r, 400));
+    fs.renameSync(file + "~", file);
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.strictEqual(child.exitCode, null);
     fs.rmSync(file);
     await ended;
     assert.match(out, /the schedule is gone, stopped/);
@@ -122,39 +128,131 @@ test("the background process: a due task waits for a free agent, is given once, 
   }
 });
 
+// git in a folder, at a given time (seconds)
+const git = (folder, when, ...args) => execFileSync("git", ["-C", folder, "-c", "user.name=t", "-c", "user.email=t@t", ...args],
+  { env: { ...process.env, GIT_COMMITTER_DATE: `@${when} +0000`, GIT_AUTHOR_DATE: `@${when} +0000` }, stdio: "pipe" });
+const commit = (folder, when, text) => {
+  fs.writeFileSync(path.join(folder, "file"), text);
+  git(folder, when, "add", "file");
+  git(folder, when, "commit", "-q", "-m", text);
+};
+
 test("new commits in a project: once its agent has stopped working, and not without end", () => {
-  const { home, dir, py, prompts } = setup("web commit api Check the calls\n");
-  const repo = path.join(home, "p", "api");
-  const git = (when, ...args) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...args],
-    { env: { ...process.env, GIT_COMMITTER_DATE: `@${when} +0000`, GIT_AUTHOR_DATE: `@${when} +0000` }, stdio: "pipe" });
-  const commit = (when, text) => git(when, "commit", "-q", "--allow-empty", "-m", text);
-  git(1000, "init", "-q", "-b", "main");
-  commit(1000, "old");
+  const { home, py, prompts } = setup("web commit api Check the calls\n");
+  const api = path.join(home, "p", "api");
+  git(api, 1000, "init", "-q", "-b", "main");
+  commit(api, 1000, "old");
   const step = (now, busy = "") => py(`t, _ = s.load("app")
 s.step("app", t, s.read_state("app"), {"web"}, set(${JSON.stringify(busy)}.split()), ${now})`);
   step(2000);
   assert.strictEqual(prompts().length, 0); // what was there before the line does not count
-  git(2100, "checkout", "-q", "-b", "exports"); // nor does a new branch without commits
+  git(api, 2100, "checkout", "-q", "-b", "exports"); // nor does a new branch without commits
+  git(api, 2100, "commit", "-q", "--amend", "-m", "old, said better"); // nor a new message for the same files
   step(2100);
   assert.strictEqual(prompts().length, 0);
-  commit(2200, "Add POST /exports");
+  commit(api, 2200, "Add POST /exports");
   step(2300, "api");
   assert.strictEqual(prompts().length, 0);
-  git(2300, "worktree", "add", "-q", path.join(home, "wt"), "-b", "fix");
-  execFileSync("git", ["-C", path.join(home, "wt"), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "Fix it"],
-    { env: { ...process.env, GIT_COMMITTER_DATE: "@2350 +0000" } });
+  git(api, 2300, "worktree", "add", "-q", path.join(home, "wt"), "-b", "fix");
+  commit(path.join(home, "wt"), 2350, "Fix it");
   step(2400);
   step(2410);
   assert.strictEqual(prompts().length, 1);
-  assert.match(prompts()[0], /^web\n\[scheduled task, commit api\] Check the calls\n\nNew in the repository of "api":\n\w+ exports: commit: Add POST \/exports\n\w+ fix: commit: Fix it\n\n/);
+  assert.match(prompts()[0], /^web\n\[scheduled task, new commits in api\] Check the calls\n\nNew in the repository of "api":\n\w{9} exports: commit: Add POST \/exports\n\w{9} fix: commit: Fix it\n\n/);
   for (let i = 0; i < 8; i++) {
-    commit(2500 + i * 10, "c" + i);
+    commit(api, 2500 + i * 10, "c" + i);
     step(2501 + i * 10);
   }
   assert.strictEqual(prompts().length, 6); // six an hour, the rest comes together later
   step(7000);
   assert.match(prompts()[6], /c5\n.*c6\n.*c7\n/);
-  assert.ok(fs.existsSync(path.join(dir, "schedule.json")));
+});
+
+test("a repository with several projects: only what changes api's own folder counts, a pull as a whole", () => {
+  const { home, py, prompts, show } = setup("web commit api Check the calls\n");
+  const [repo, web, api] = ["p", "p/web", "p/api"].map((d) => path.join(home, d));
+  const step = (now) => py(`t, _ = s.load("app")
+s.step("app", t, s.read_state("app"), {"web"}, set(), ${now})`);
+  git(repo, 1000, "init", "-q", "-b", "main");
+  commit(web, 1000, "first");
+  step(2000);
+  commit(web, 2100, "a button");
+  step(2200);
+  assert.strictEqual(prompts().length, 0);
+  assert.strictEqual(JSON.parse(py(`print(json.dumps(s.read_state("app")))`))["web commit api Check the calls"].last, 2100); // no second look
+  assert.match(show(), /last: never · next: when there are new commits in api\n/);
+  git(repo, 2300, "checkout", "-q", "-b", "exports");
+  commit(api, 2300, "Add POST /exports");
+  commit(web, 2310, "call it");
+  git(repo, 2320, "checkout", "-q", "main");
+  git(repo, 2320, "merge", "-q", "exports");
+  assert.match(show(), /last: never · next: as soon as web is free and api is not working\n/);
+  step(2400);
+  assert.strictEqual(prompts().length, 1);
+  assert.match(prompts()[0], /:\n\w{9} exports: commit: Add POST \/exports\n\w{9}\.\.\w{9} main: merge exports: Fast-forward\n\n/);
+});
+
+test("a task that can't be sent: tried five times, then left until its next time; sent once if Herdr does not answer", () => {
+  const { home, py, prompts } = setup("web daily 00:00 Run npm audit\n");
+  const id = "web daily 00:00 Run npm audit";
+  const steps = (n, patch = "") => JSON.parse(py(`${patch}
+t, _ = s.load("app")
+state = s.read_state("app") or {${JSON.stringify(id)}: {"last": 0, "given": []}}
+s.log = lambda text: print(text, file=sys.stderr)
+for i in range(${n}): s.step("app", t, state, {"web"}, set(), 1e9 + i)
+print(json.dumps(s.read_state("app")))`))[id];
+  fs.writeFileSync(path.join(home, "blocked"), "");
+  assert.deepStrictEqual(steps(4), { last: 0, given: [], at: null, tried: 4 });
+  assert.deepStrictEqual(steps(1), { last: 1e9, given: [], at: null, tried: 0 });
+  fs.rmSync(path.join(home, "blocked"));
+  steps(1);
+  assert.strictEqual(prompts().length, 0);
+
+  // a disk that is full: what can't be noted is not given, and it is not lost
+  fs.rmSync(path.join(home, "state", "herdr-team", "app", "schedule.json"));
+  const full = `real = s.write_state
+def once(*a):
+    s.write_state = real
+    raise OSError("No space left on device")
+s.write_state = once`;
+  assert.throws(() => steps(1, full), /No space left/);
+  assert.strictEqual(prompts().length, 0);
+  const slow = `import subprocess
+sent = []
+def run(command, **more):
+    sent.append(command)
+    raise subprocess.TimeoutExpired(command, 60)
+s.subprocess.run = run`;
+  assert.strictEqual(steps(3, slow).last, 1e9); // it may have arrived: not sent again
+});
+
+test("the background process outlives a night's sleep, a full disk and an unreadable file", () => {
+  const { py, prompts, status, file, dir } = setup("web daily 00:00 Run npm audit\n");
+  fs.writeFileSync(path.join(dir, "schedule.json"), JSON.stringify({ "web daily 00:00 Run npm audit": { last: 0, given: [] } }));
+  // `steps` steps of the process, `before` runs ahead of each with its number n
+  const run = (steps, before) => py(`import time, types
+n = 0
+def ahead():
+${before.split("\n").map((l) => "    " + l).join("\n")}
+def sleep(x):
+    global n
+    n += 1
+    if n >= ${steps}: sys.exit()
+    ahead()
+s.time = types.SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=sleep)  # subprocess has its own sleeps
+ahead()
+s.run("app")`);
+  // Herdr does not answer at first, and eight hours pass between two steps
+  assert.doesNotMatch(run(4, "now = 1.8e9 + n * 28800\ns.time.time = lambda: now"), /stopped/);
+  status("web", "idle");
+  const out = run(6, `real = s.write_state if n == 0 else real_write
+globals()["real_write"] = real
+def full(*a): raise OSError(28, "No space left on device")
+s.write_state = full if n < 3 else real`);
+  assert.strictEqual(out.match(/nothing can be given now: .*No space left on device/g).length, 1); // said once
+  assert.strictEqual(prompts().length, 1);
+  fs.writeFileSync(file, Buffer.from([0x77, 0x65, 0x62, 0x20, 0xcf, 0xf0, 0xe8, 0x0a])); // not UTF-8
+  assert.match(run(2, "pass"), /line 1: write AGENT WHEN TASK/);
 });
 
 test("herdr-team starts the process with the team, and shows the schedule", async () => {
@@ -165,17 +263,18 @@ test("herdr-team starts the process with the team, and shows the schedule", asyn
   const team = (...args) => execFileSync("sh", [path.join(__dirname, "herdr-team"), ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   fs.writeFileSync(path.join(home, "app.txt"), "web ~/p/web Frontend\n");
   team(path.join(home, "app.txt"));
+  assert.throws(() => team(path.join(home, "app.schedule.txt")), /is the schedule of a team/);
   const file = path.join(fs.realpathSync(home), "app.schedule.txt"); // next to the team file
   assert.ok(team("--schedule", "app").startsWith("No schedule yet. Write it to "));
   assert.ok(!fs.existsSync(path.join(dir, "schedule.log"))); // nothing to run
   fs.writeFileSync(file, "web every 2h Look at the logs\nweb daily x\n");
   status("web", "idle");
   try {
-    team(path.join(home, "app.txt"));
+    assert.ok(team(path.join(home, "app.txt")).includes("app.schedule.txt: line 2: write AGENT WHEN TASK"));
     const log = () => fs.readFileSync(path.join(dir, "schedule.log"), "utf8");
     await until("start", () => log().includes("started"));
     const shown = team("--schedule", "app");
-    assert.match(shown, /web · every 2h · last: never · next: \w+ \d\d:\d\d\nLook at the logs\n\n⚠ line 2: write AGENT WHEN TASK/);
+    assert.match(shown, /web · every 2h · last: never · next: \w+ \d\d:\d\d\nLook at the logs\n\n⚠ line 2: write AGENT WHEN TASK[^\n]*\n\nWhat was given and when: .*schedule\.log\n$/);
     assert.ok(!shown.includes("being watched"));
     assert.throws(() => team("--schedule", "nope"), /no such team: nope/);
     fs.rmSync(file);
