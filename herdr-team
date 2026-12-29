@@ -11,16 +11,23 @@
 #        herdr-team --journal TEAM [WORD]        finished tasks: the latest 20, or all that mention WORD
 #        herdr-team --session ID [WORD]          a session from a journal in short, or the parts that mention WORD
 #        herdr-team --clear TEAM NAME            have the agent write down what is open, then clear its session
+#        herdr-team --jobs TEAM                  jobs: chains of steps, each started when the one before it is finished
+#        herdr-team --stop-job TEAM JOB          stop a job: its next steps don't start
 # used by the agents and their hooks:
-#        herdr-team --done TEAM NAME [--open] "SUMMARY"   write a finished task to the journal (or SUMMARY on stdin);
-#                                                --open: not finished, the user is clearing the session
+#        herdr-team --done TEAM NAME [--open] [--step JOB] "SUMMARY"   write a finished task to the journal (or SUMMARY on stdin);
+#                                                --open: not finished, the user is clearing the session;
+#                                                --step: it was the agent's step of this job: run the check of its project
+#                                                and, if it passes, start the next step
+#        herdr-team --job TEAM LEAD "TITLE" NAME "TASK" [NAME "TASK"]...   start a job; its last step, the check of the whole, is the lead's
 #        herdr-team --hook-start TEAM NAME       SessionStart: note the new session, show the latest finished work
 #        herdr-team --hook-compact TEAM NAME     PreCompact: what to put in the summary; PostCompact: write it to the journal
-#        herdr-team --hook-stop TEAM NAME        Stop: clear the session if the turn ended with --done, the lead's with --open
+#        herdr-team --hook-stop TEAM NAME        Stop: deliver what the agent could not take before; clear the session if the turn ended with --done, the lead's with --open
 # TEAM_FILE: one teammate per line, NAME PATH ROLE (# starts a comment), as many as you like, e.g.
 #   web     ~/app/web     Next.js frontend: pages, components, API calls
 #   api     ~/app/api     Node.js API: the HTTP API the frontend uses
 #   worker  ~/app/worker  Background jobs: queues, scheduled tasks, emails
+#     check: make test                          what has to pass before a job goes on after a step of the teammate above;
+#                                               "check: none": nothing; no such line: the test and build of its package.json
 # Teammates already running in Herdr are left alone. A lead started here gets the team graph on its right.
 herdr=${HERDR_BIN_PATH:-herdr}
 root="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-team"
@@ -61,6 +68,65 @@ record() {
       + if $open != "" then {open: $open} else {} end' >> "$root/$1/journal.jsonl"
 }
 
+# jobs: $root/TEAM/jobs/JOB.json, {id, title, at: the current step from 0, steps: [{agent, task, result}], stopped}.
+# It is over when "at" is past the last step. "failed" of a step: how many times its check did not pass. The last step is the lead's: the check of the whole job.
+# my_steps TEAM NAME: the numbers of the jobs whose current step is this agent's
+my_steps() {
+  for f in "$root/$1"/jobs/*.json; do
+    [ -f "$f" ] && jq -r --arg n "$2" 'select((.stopped | not) and .steps[.at].agent? == $n) | .id' "$f"
+  done
+}
+# check_of TEAM NAME: the command that checks a teammate's project: from the team file, else its test and build scripts
+check_of() {
+  own=$(awk -F'\t' -v n="$2" '$1 == n { sub(/^[^\t]*\t/, ""); print }' "$root/$1/checks.tsv" 2>/dev/null)
+  [ "$own" != none ] || return 0
+  [ -z "$own" ] || { printf '%s\n' "$own"; return; }
+  p=$(awk -F'\t' -v n="$2" '$1 == n { print $2; exit }' "$root/$1/team.tsv")
+  [ -f "$p/package.json" ] || return 0
+  pm=npm
+  if [ -f "$p/pnpm-lock.yaml" ]; then pm=pnpm; elif [ -f "$p/yarn.lock" ]; then pm=yarn; elif [ -f "$p/bun.lock" ] || [ -f "$p/bun.lockb" ]; then pm=bun; fi
+  # "npm init" writes a test script that only fails
+  jq -r --arg pm "$pm" '.scripts // {} | [("test", "build") as $s | select(.[$s] // "" | . != "" and (contains("no test specified") | not)) | "\($pm) run \($s)"]
+    | join(" && ")' "$p/package.json" 2>/dev/null
+}
+# step_text TEAM JOB: the message that starts the current step
+step_text() {
+  jq -r --arg self "$self" --arg team "$1" --arg check "$(check_of "$1" "$(jq -r '.steps[.at].agent' "$root/$1/jobs/$2.json")")" '
+    (.steps | length - 1) as $n | .at as $i | .steps[$i] as $s
+    | "[job \(.id), \(if $i == $n then "final check" else "step \($i + 1) of \($n)" end)] \(.title)\n\n"
+      + if $i == $n then
+          "All the steps are finished. Check the result as a whole before the user sees it: does it do what the user asked, do the parts fit each other (contracts, names, types), do the tests and the build pass, does it work from one end to the other. If something is wrong, send it to the agent whose part it is (\"[from \($s.agent), reply needed]\"), wait for the fix and check again."
+        else "Your step, in the words of the lead:\n\($s.task)" end
+      + (if $i > 0 then "\n\nWhat was done before:" + ([.steps[:$i][] | "\n- \(.agent): \(.result)"] | join("")) else "" end)
+      + if $i == $n then
+          "\n\nWhen all of it works, tell the user the final result, then record it with the last command of the turn: "
+        else
+          "\n\nThe next step builds on yours, so check your part first. If you can\u0027t finish it, or what was done before is wrong, don\u0027t record it: write to the lead \"\(.steps[$n].agent)\" and wait. When it is finished, don\u0027t hand it over or report to anyone yourself: record it with the last command of the turn, the lead is told and the next step starts by itself. In the summary give what the next agent needs (contract, paths): "
+        end
+      + "\($self) --done \($team) \($s.agent) --step \(.id) \"<summary>\""
+      + if $check == "" then "" else
+          "\nThis command first runs the check of your project, so give it a timeout of 600000: \($check)\nIf the check fails, nothing is recorded and the job stays at your step: fix the problem and run the command again. Don\u0027t weaken or skip the tests to get through."
+        end' "$root/$1/jobs/$2.json"
+}
+# send TEAM NAME JOB TEXT: a message to an agent; what it can't take now is kept until its current turn ends
+send() {
+  "$herdr" agent prompt "$2" "$4" </dev/null >/dev/null 2>&1 && return
+  jq -cn --argjson job "$3" --arg text "$4" '{job: $job, text: $text}' >> "$root/$1/$2.pending.jsonl"
+  echo "\"$2\" can't take a message now (not running, or waiting for the user's decision): it gets it when its next turn ends."
+}
+# change_job TEAM JOB FILTER [JQ ARGS]
+change_job() {
+  f=$root/$1/jobs/$2.json filter=$3
+  shift 3
+  jq "$@" "$filter" "$f" > "$f.new" && mv "$f.new" "$f"
+}
+# start_step TEAM JOB ACTOR: give the current step to its agent. A lead that starts its own step reads it right here
+start_step() {
+  agent=$(jq -r '.steps[.at].agent' "$root/$1/jobs/$2.json")
+  if [ "$agent" = "$3" ] && is_lead "$1" "$3"; then printf 'The next step is yours, go on with it now:\n\n'; step_text "$1" "$2"
+  else send "$1" "$agent" "$2" "$(step_text "$1" "$2")"; fi
+}
+
 case $1 in
 --teams)
   listing ""
@@ -68,14 +134,123 @@ case $1 in
   ;;
 --done)
   teammate "$2" "$3" || { echo "herdr-team: no agent \"$3\" in team \"$2\"" >&2; exit 1; }
-  team=$2 name=$3 open=
+  team=$2 name=$3 open= step=
   shift 3
-  if [ "$1" = --open ]; then open=cleared; shift; fi
+  while :; do
+    case $1 in
+    --open) open=cleared; shift ;;
+    --step) step=$2; shift 2 || exit 2 ;;
+    *) break ;;
+    esac
+  done
+  [ -z "$open" ] || step=none # unfinished: the step stays with the agent
+  mine=$(my_steps "$team" "$name")
+  if [ -z "$step" ] && [ -n "$mine" ]; then
+    echo "herdr-team: not saved. You have a step of job $(echo $mine) to finish. If this is it, add --step <job> before the summary; if you finished something else, --step none" >&2
+    exit 1
+  fi
+  [ "$step" != none ] || step=
+  if [ -n "$step" ] && ! printf '%s\n' "$mine" | grep -qxF -- "$step"; then
+    echo "herdr-team: not saved. Job $step has no step for you now: it is finished, stopped or not its turn yet. If the work is finished anyway, use --step none" >&2
+    exit 1
+  fi
   if [ $# -gt 0 ]; then text=$1; else text=$(cat); fi
   [ -n "$(printf '%s' "$text" | tr -d '[:space:]')" ] || { echo "herdr-team: the summary is empty" >&2; exit 1; }
-  record "$team" "$name" "$CLAUDE_CODE_SESSION_ID" "$open" "$text" || exit 1
+  job=$root/$team/jobs/$step.json note= check=
+  [ -z "$step" ] || check=$(check_of "$team" "$name")
+  if [ -n "$check" ]; then
+    log=$root/$team/jobs/$step.log
+    p=$(awk -F'\t' -v n="$name" '$1 == n { print $2; exit }' "$root/$team/team.tsv")
+    (cd "$p" && CI=true sh -c "$check") </dev/null >"$log" 2>&1
+    status=$?
+    # the job may have been stopped meanwhile
+    my_steps "$team" "$name" | grep -qxF -- "$step" || { echo "herdr-team: not saved. Job $step has no step for you any more" >&2; exit 1; }
+    if [ $status != 0 ]; then
+      change_job "$team" "$step" '.steps[.at].failed += 1' || exit 1
+      failed=$(jq -r '.steps[.at].failed' "$job")
+      end=$(tail -n 60 "$log" | cut -c1-400)
+      printf 'herdr-team: not saved, the check failed (exit status %s): %s\n%s\n\nThe whole output: %s\n' "$status" "$check" "$end" "$log" >&2
+      if [ $((failed % 3)) != 0 ]; then echo "The job stays at your step: fix the problem and run the same command again." >&2
+      elif is_lead "$team" "$name"; then echo "It has failed $failed times. If you don't know how to fix it, tell the user what is wrong and wait." >&2
+      else
+        send "$team" "$(head -n 1 "$root/$team/team.tsv" | cut -f1)" "$step" "$(jq -r --arg check "$check" --arg end "$end" '
+          "[job \(.id), step \(.at + 1) of \(.steps | length - 1) is stuck] \(.title)\n\nThe check of \"\(.steps[.at].agent)\" has failed \(.steps[.at].failed) times: \($check)\n\($end)\n\nThe next step has not started. Find out what is wrong and write to \"\(.steps[.at].agent)\" how to go on. If the cause is in another project, have its agent fix it. If the team can\u0027t solve it, tell the user."' "$job")" >&2
+        echo "It has failed $failed times, so the lead is told. If you know how to fix it, go on; if not, end your turn and wait for the lead." >&2
+      fi
+      exit 1
+    fi
+  fi
+  [ -z "$step" ] || note=$(jq -r '(.steps | length - 1) as $n
+    | "\n(job \(.id), \(if .at == $n then "final check" else "step \(.at + 1) of \($n)" end): \(.title))"' "$job")
+  record "$team" "$name" "$CLAUDE_CODE_SESSION_ID" "$open" "$text$note" || exit 1
+  if [ -n "$step" ]; then
+    change_job "$team" "$step" '.steps[.at].result = $text | .at += 1' --arg text "$text" || exit 1
+    lead=$(head -n 1 "$root/$team/team.tsv" | cut -f1)
+    next=$(jq -r '.steps[.at].agent // empty' "$job")
+    if [ -z "$next" ]; then echo "Job $step is finished."
+    else
+      # the lead follows the job; when the next step is its own, that message says it all
+      [ "$next" = "$lead" ] || [ "$name" = "$lead" ] || send "$team" "$lead" "$step" "$(jq -r --arg me "$name" '
+        "[job \(.id), step \(.at) of \(.steps | length - 1) finished] \(.title)\n\n\($me): \(.steps[.at - 1].result)\n\n\"\(.steps[.at].agent)\" has its step now. This is a report: do nothing, unless the result is clearly not what the job needs. Then write to both of them."' "$job")"
+      start_step "$team" "$step" "$name"
+      [ "$next" != "$lead" ] || [ "$name" != "$lead" ] || exit 0
+    fi
+  fi
   if is_lead "$team" "$name" && [ -z "$open" ]; then echo "Saved to the team journal."
   else echo "Saved to the team journal. End your turn now: the session is cleared right after it."; fi
+  exit 0
+  ;;
+--job)
+  teammate "$2" "$3" && is_lead "$2" "$3" || { echo "herdr-team: only the lead of a team starts its jobs" >&2; exit 1; }
+  team=$2 name=$3 title=$4
+  if [ $# -lt 6 ] || [ $(($# % 2)) = 1 ] || [ -z "$title" ]; then
+    echo 'usage: herdr-team --job TEAM LEAD "TITLE" NAME "TASK" [NAME "TASK"]...' >&2; exit 2
+  fi
+  shift 4
+  steps='[]'
+  while [ $# -gt 0 ]; do
+    teammate "$team" "$1" || { echo "herdr-team: no agent \"$1\" in team \"$team\"" >&2; exit 1; }
+    [ -n "$(printf '%s' "$2" | tr -d '[:space:]')" ] || { echo "herdr-team: the task of \"$1\" is empty" >&2; exit 1; }
+    steps=$(printf '%s' "$steps" | jq -c --arg agent "$1" --arg task "$2" '. + [{agent: $agent, task: $task}]')
+    shift 2
+  done
+  mkdir -p "$root/$team/jobs" || exit 1
+  id=1
+  until (set -C; : > "$root/$team/jobs/$id.json") 2>/dev/null; do
+    [ -e "$root/$team/jobs/$id.json" ] || { echo "herdr-team: cannot write to $root/$team/jobs" >&2; exit 1; }
+    id=$((id + 1))
+  done
+  printf '%s' "$steps" | jq --argjson id "$id" --arg title "$title" --arg lead "$name" \
+    '{id: $id, title: $title, at: 0, steps: (. + [{agent: $lead, task: "check the whole job"}])}' > "$root/$team/jobs/$id.json" || exit 1
+  echo "Job $id is started. You get a report after each step and the final check at the end."
+  start_step "$team" "$id" "$name"
+  exit 0
+  ;;
+--jobs)
+  [ -f "$root/$2/team.tsv" ] || { echo "herdr-team: no such team: $2" >&2; exit 1; }
+  # those going on, and the latest ten of the others
+  cat "$root/$2"/jobs/*.json 2>/dev/null | jq -rs '
+    def over: .stopped or .at >= (.steps | length);
+    sort_by(.id) | ([.[] | select(over)][-10:] + [.[] | select(over | not)])
+    | if . == [] then "No jobs yet." else .[] | . as $j
+      | "job \(.id)\(if .stopped then " · stopped" elif over then " · finished" else "" end): \(.title)",
+        (.steps | to_entries[] | "  \(if .key < $j.at then "✓" elif .key == $j.at and ($j.stopped | not) then "▶" else "○" end) \(.value.agent): \(.value.task | split("\n")[0])") end'
+  exit 0
+  ;;
+--stop-job)
+  case $3 in "" | *[!0-9]*) echo "usage: herdr-team --stop-job TEAM JOB" >&2; exit 2 ;; esac
+  job=$root/$2/jobs/$3.json
+  [ -f "$job" ] || { echo "herdr-team: no job $3 in team \"$2\"" >&2; exit 1; }
+  jq -e '(.stopped | not) and .at < (.steps | length)' "$job" >/dev/null || { echo "Job $3 is over already."; exit 0; }
+  change_job "$2" "$3" '.stopped = true' || exit 1
+  agent=$(jq -r '.steps[.at].agent' "$job")
+  pending=$root/$2/$agent.pending.jsonl
+  if [ -f "$pending" ] && jq -e -n --argjson id "$3" 'any(inputs; .job == $id)' "$pending" >/dev/null; then # it has not got the step yet
+    jq -c --argjson id "$3" 'select(.job != $id)' "$pending" > "$pending.new" && mv "$pending.new" "$pending"
+  elif ! is_lead "$2" "$agent"; then
+    send "$2" "$agent" "$3" "[job $3] The job is stopped: don't go on with your step. Leave the files as they are and tell the lead in one message what you have changed so far."
+  fi
+  echo "Job $3 is stopped."
   exit 0
   ;;
 --clear)
@@ -151,6 +326,9 @@ case $1 in
   printf '%s' "$input" | jq -c --argjson old "${old:-null}" --argjson open "$open" \
     '{ts: (if $open and .source == "clear" then $old.ts else null end // now), cleared: (.source == "clear"),
       sessions: (($old.sessions // []) - [.session_id] + [.session_id] | .[-50:])}' > "$state"
+  for id in $(my_steps "$2" "$3"); do
+    printf 'You have a step to finish. Go on with it when a message comes; if that message is this same step, it is one task, not two:\n%s\n\n' "$(step_text "$2" "$id")"
+  done
   [ -s "$journal" ] || exit 0
   if is_lead "$2" "$3"; then
     echo "The latest finished tasks of your team (more: $self --journal $2):"
@@ -184,6 +362,15 @@ case $1 in
   state=$root/$2/$3.session.json
   [ -f "$state" ] && new=$(jq -c '.cleared = false' "$state") && printf '%s\n' "$new" > "$state"
   [ "$HERDR_ENV" = 1 ] && [ -n "$HERDR_PANE_ID" ] || exit 0
+  # messages of jobs that the agent could not take: they start its next turn, so nothing is cleared now
+  pending=$root/$2/$3.pending.jsonl
+  if [ -s "$pending" ] && mv "$pending" "$pending.$$" 2>/dev/null; then
+    if "$herdr" agent prompt "$HERDR_PANE_ID" "$(jq -rs 'map(.text) | join("\n\n---\n\n")' "$pending.$$")" </dev/null >/dev/null 2>&1; then
+      rm -f "$pending.$$"
+      exit 0
+    fi
+    cat "$pending.$$" >> "$pending" && rm -f "$pending.$$"
+  fi
   # a message that came during the turn starts the next one right away: let it, that turn ends here too
   sleep "${HERDR_TEAM_CLEAR_DELAY:-2}"
   # finished = --done succeeded and nothing came after it: no other command, no new message
@@ -230,7 +417,7 @@ team_here() {
   done
 }
 
-case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --clear TEAM NAME" >&2; exit 2 ;; esac
+case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --clear TEAM NAME | --jobs TEAM | --stop-job TEAM JOB" >&2; exit 2 ;; esac
 if [ $# -gt 0 ]; then
   team=$1
   label=$(basename "$team" .txt)
@@ -256,9 +443,13 @@ fi
 dir="$root/$label"
 mkdir -p "$dir" || exit 1
 # NAME<TAB>PATH<TAB>ROLE, ~ expanded
-members=$(grep -v -E '^[[:space:]]*(#|$)' "$team" |
+members=$(grep -v -E '^[[:space:]]*(#|$|check:)' "$team" |
   awk -v home="$HOME" '{ n = $1; p = $2; sub(/^~/, home, p); $1 = $2 = ""; sub(/^ +/, ""); print n "\t" p "\t" $0 }')
 lead=$(printf '%s\n' "$members" | head -n 1 | cut -f1)
+# NAME<TAB>COMMAND of the teammates with a "check:" line under them; team.tsv itself has none, then they stay as they are
+[ "$team" = "$dir/team.tsv" ] || awk '/^[ \t]*(#|$)/ { next }
+  /^[ \t]*check:/ { sub(/^[ \t]*check:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); if (n != "" && $0 != "") print n "\t" $0; next }
+  { n = $1 }' "$team" > "$dir/checks.tsv"
 printf '%s\n' "$members" > "$dir/team.tsv"
 # TEAM<TAB>LEAD of the other teams
 leads=$(teams | awk -F'\t' -v t="$label" '$1 != t && !seen[$1]++ { print $1 "\t" $2 }')
@@ -275,7 +466,7 @@ Team rules:
 2. If the task spans several projects, do your part and hand the rest to the owners, each their own part: what is already done, the contract (endpoints, fields, types, request and response examples), file paths and exactly what is needed from them. If your part depends on someone else's, ask for it first and continue when the reply arrives.
 3. You may read another project to understand the contract, but only its own agent may change it. Don't delegate work in another project to subagents.
 4. If you changed something others depend on (APIs, shared types, environment variables, routes), immediately tell those affected what changed and where.
-5. A message that starts with "[from X]" or "[from X, reply needed]" came from agent X, not from the user. Carry out its task by these same rules; when done, reply in one message to whoever is waiting for the result (X or the agent X named), if anyone is. When forwarding such a task, say who is waiting for the result. If it is a report, continue your work taking it into account. Don't reply to reports and acknowledgements and don't say thanks, or the agents will loop. Don't return a task to the sender without doing your part.
+5. A message that starts with "[from X]" or "[from X, reply needed]" came from agent X, not from the user. Carry out its task by these same rules; when done, reply in one message to whoever is waiting for the result (X or the agent X named), if anyone is. When forwarding such a task, say who is waiting for the result. If it is a report, continue your work taking it into account. Don't reply to reports and acknowledgements and don't say thanks, or the agents will loop. Don't return a task to the sender without doing your part. A message that starts with "[job N" is about a job your lead started: do the step it gives you and finish it the way it says, nobody else waits for a reply.
 EOF
   if [ "$1" = "$lead" ]; then
     cat <<EOF
@@ -296,6 +487,7 @@ EOF
   if [ "$1" = "$lead" ]; then
     cat <<EOF
 9. The user reports bugs and inaccuracies to you. First find the work in the journal, then forward the problem to the agent who did it: the user's words verbatim, the journal entry with its session id and the files to start with. If several agents took part, decide by their entries whose part it is. If the agent could not fix it, have it read the old session (rule 8) before the next attempt. When it is fixed, tell the user in brief.
+10. When a task needs several agents one after another, each building on the result of the one before, don't pass it along by messages: start a job with all its steps in order: $self --job $label $1 "<what the user asked for>" <name> "<task>" <name> "<task>" ... Each task says all its agent needs to know except the earlier results, which are added by themselves. When an agent finishes its step, the check of its project (tests, build) runs by itself; if it fails, the agent fixes the problem first. When it passes, you get a report and the next agent starts at once. The user doesn't check the steps, only the final result: the last step is yours, a check of the whole job. If an agent is stuck (you are told when its check has failed three times) or did the wrong thing, help it; if the plan itself is wrong, stop the job ($self --stop-job $label <job>) and start a new one. Jobs and where they are: $self --jobs $label. Parts that don't depend on each other go out as ordinary messages, at the same time.
 EOF
   fi
   cat <<EOF
@@ -340,7 +532,7 @@ printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
     jq -R . | jq -cs --argjson lead "$leads_team" --arg self "$self" --arg team "$label" --arg me "$name" --arg sl "$status_line" \
       '{permissions: {allow: ([.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"]
            + ["Bash(\($self) --done \($team) \($me):*)", "Bash(\($self) --journal \($team):*)", "Bash(\($self) --session:*)"]
-           + if $lead then ["Bash(\($self) --teams)"] else [] end)},
+           + if $lead then ["Bash(\($self) --teams)", "Bash(\($self) --job \($team) \($me):*)", "Bash(\($self) --jobs \($team))", "Bash(\($self) --stop-job \($team):*)"] else [] end)},
         hooks: {
           SessionStart: [{matcher: "startup|clear", hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-start \($team | @sh) \($me | @sh)"}]}],
           PreCompact: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-compact \($team | @sh) \($me | @sh)"}]}],
