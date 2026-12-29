@@ -15,7 +15,6 @@ lead first. Only messages between agents that are in herdr-teams are logged, to
 ~/.local/state/herdr-agent-graph/team-<team>.jsonl, by agent-graph.sh; a message across two teams goes to both logs.
 Finished tasks come from the team journal, <team>/journal.jsonl, and the start of each agent's session from
 <team>/<agent>.session.json, both written by herdr-team.
-Serious problems, those that wait for the user, are in <team>/problems/.
 """
 import codecs
 import functools
@@ -587,14 +586,14 @@ class View:
         self.node = {n: n for n in self.names}  # agent -> its node; agents of another team share the node "@team"
         self.guests = {}  # "@team" -> its agents that talked to this team, in order of appearance
         self.last = {}  # "@team" -> time of its latest message with this team
+        self.problems = Problems(team)
+        self.problems.poll(time.time())
         self.feed = Feed(log_path(team))
         self.journal = Feed(os.path.join(TEAMS, team, "journal.jsonl"))
         self.journal.poll()
-        self.problems = Problems(team)
-        self.problems.poll(time.time())
         for e in self.feed.poll():  # history: shown in the feed, no packets
             self.place(e)
-        self.items = self.merged()  # the feed on screen: messages and finished tasks by time
+        self.items = self.everything()  # the feed on screen: messages and finished tasks by time
         self.agents = Agents()
         if poll_agents:
             self.agents.start()
@@ -754,6 +753,9 @@ class View:
         self.later(f"opening the changes of {name}…", work)
 
     # state
+    def everything(self):
+        return sorted(self.merged() + self.problems.events, key=lambda e: e["ts"])
+
     def place(self, e):
         """Give an agent of another team a node: one per team; remember when that team last talked."""
         for side in ("from", "to"):
@@ -771,7 +773,7 @@ class View:
             self.last[key] = max(self.last.get(key, 0), e["ts"])
 
     def merged(self):
-        return sorted(self.feed.events + self.journal.events + self.problems.events, key=lambda e: e["ts"])
+        return sorted(self.feed.events + self.journal.events, key=lambda e: e["ts"])
 
     def waits(self):
         """{agent: [(whom, since), ...]}: who has asked whom ("[from X, reply needed]") and got no answer yet. A question
@@ -817,9 +819,10 @@ class View:
         return "cleared" if (self.agents.sessions.get(name) or {}).get("cleared") else st
 
     def tick(self, now):
+        problems = self.problems.poll(now)
         picked = self.items[self.sel] if self.sel is not None and self.sel < len(self.items) else None
         new = self.feed.poll()
-        done = self.journal.poll() + self.problems.poll(now)
+        done = self.journal.poll()
         for e in done:
             e["_seen"] = now
         for e in new:
@@ -828,8 +831,8 @@ class View:
             a, b = self.node[e["from"]], self.node[e["to"]]
             if a != b:
                 self.packets.append({"a": a, "b": b, "t0": now, "text": clean(e["text"])})
-        if new or done:
-            self.items = self.merged()
+        if new or done or problems:
+            self.items = self.everything()
             if self.sel is not None:  # keep the picked line picked
                 self.sel = next((i for i, e in enumerate(self.items) if e is picked or picked and "problem" in e
                                  and e["problem"] == picked.get("problem")), 0)
@@ -1377,7 +1380,7 @@ def selftest():
         assert "t-b" in v.waits()
         v.journal.events.append({**journal, "from": "t-b", "to": "journal", "done": True})
         assert "t-b" in v.waits()
-        v.items = v.merged()
+        v.items = v.everything()
         assert re.search(r"t-b +◌ open +which one\?", frame(later))
         v.journal.events.pop()
         ask("t-a", "t-b", "that one", "")
