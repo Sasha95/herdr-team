@@ -430,16 +430,27 @@ test("a job: a finished step is reported to the lead and starts the next one, th
   run("--done", "app", "api", "--step", "1", "POST /exports");
   out = sent();
   assert.deepStrictEqual(out.map((m) => m[0]), ["web"]); // one message, not a report and the check
-  assert.match(out[0][1], /^\[job 1, final check\] [^]*- worker: Job export-csv[^]*- api: POST \/exports[^]*--done app web --step 1/);
+  assert.match(out[0][1], /^\[job 1, final check\] [^\n]*\n\nAll the steps are finished\. Check the result as a whole[^]*- worker: Job export-csv[^]*- api: POST \/exports[^]*--done app web --step 1/);
   assert.strictEqual(run("--done", "app", "web", "--step", "1", "Works"), "Job 1 is finished.\nSaved to the team journal.\n");
   assert.match(run("--jobs", "app"), /^job 1 · finished: /);
   run("--done", "app", "web", "Something else"); // no step to finish any more
   assert.deepStrictEqual(sent(), []);
 
-  // the lead's own step in the middle of a job: it reads the step in the answer of the command
-  assert.match(run("--job", "app", "web", "Two", "web", "Draw it"), /The next step is yours[^]*\[job 2, step 1 of 1\] Two[^]*Draw it/);
-  out = run("--done", "app", "web", "--step", "2", "Drawn");
-  assert.ok(/\[job 2, final check\] Two/.test(out) && !out.includes("End your turn"));
+  // the lead's own step: it reads it in the answer of the command and is not told to write to itself
+  out = run("--job", "app", "web", "Two", "web", "Draw it", "api", "Serve it", "web", "Look at\nall of it");
+  assert.match(out, /The next step is yours[^]*\[job 2, step 1 of 2\] Two\n\nYour step, in your own words:\nDraw it\n/);
+  assert.ok(!out.includes("write to the lead") && out.includes("record it with the last command of the turn: the next step starts by itself."));
+  assert.strictEqual(run("--done", "app", "web", "--step", "2", "Drawn"), "Saved to the team journal.\n");
+  out = sent();
+  assert.deepStrictEqual(out.map((m) => m[0]), ["api"]);
+  assert.match(out[0][1], /in the words of the lead:\nServe it\n[^]*write to the lead "web" and wait\. When it is finished, don't hand it over/);
+  // a last step of the lead and the check of the whole are one step, not two
+  assert.match(run("--jobs", "app"), /\njob 2: Two\n  ✓ web: Draw it\n  ▶ api: Serve it\n  ○ web: Look at\n$/);
+  run("--done", "app", "api", "--step", "2", "Served");
+  out = sent();
+  assert.deepStrictEqual(out.map((m) => m[0]), ["web"]);
+  assert.match(out[0][1], /^\[job 2, final check\] Two\n\nYour step, in your own words:\nLook at\nall of it\n\nIt is the last one\. After it check the result as a whole[^]*- web: Drawn\n- api: Served\n/);
+  assert.strictEqual(run("--done", "app", "web", "--step", "2", "Fine"), "Job 2 is finished.\nSaved to the team journal.\n");
   assert.deepStrictEqual(sent(), []);
 });
 
