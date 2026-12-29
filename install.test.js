@@ -49,7 +49,7 @@ test("installs the hook, its three settings entries and the sidebar rows once, k
   install();
   const again = install();
 
-  for (const f of ["agent-graph.sh", "agent-graph.py"]) {
+  for (const f of ["agent-graph.sh", "agent-graph.py", "team-schedule.py"]) {
     assert.strictEqual(read(".claude", "hooks", f), fs.readFileSync(path.join(__dirname, f), "utf8"));
   }
   const hook = [{ type: "command", command: `sh '${home}/.claude/hooks/agent-graph.sh'`, timeout: 5 }];

@@ -19,7 +19,7 @@ The team graph, to the right of the lead, shows who waits for whom, inside the t
 - herdr 0.9.3 or newer
 - Claude Code
 - jq
-- Python 3, for the team graph
+- Python 3, for the team graph and the schedule
 - [Hunk](https://github.com/modem-dev/hunk), for the window with an agent's git diff: `brew install hunk`
 - Node.js, only for the tests
 
@@ -30,7 +30,7 @@ The team graph, to the right of the lead, shows who waits for whom, inside the t
 ```
 
 The script:
-- copies the `agent-graph.sh` hook and the `agent-graph.py` team graph to `~/.claude/hooks/`;
+- copies the `agent-graph.sh` hook, the `agent-graph.py` team graph and the `team-schedule.py` [schedule](#schedule) to `~/.claude/hooks/`;
 - registers the hook in `~/.claude/settings.json` for the `PreToolUse` (Bash), `SubagentStart` and `SubagentStop` events, keeping a backup of the file;
 - adds rows to the herdr sidebar (`~/.config/herdr/config.toml`) and reloads the config;
 - links the `diff-window` folder to herdr as a plugin: the window with an agent's git diff. Herdr runs it from this folder, so after moving the repository run the script again.
@@ -143,6 +143,37 @@ A session is not cleared if:
 
 Claude Code deletes old sessions, after 30 days by default (`cleanupPeriodDays`). The summary stays in the journal. `--session` opens only sessions from the journals.
 
+### Schedule
+
+Agents can get tasks without you: by the clock, or when there are new commits in a teammate's project. Write them to `app.schedule.txt` next to the team file `app.txt`, one per line: agent, when, task.
+
+```
+web     daily 09:00     Run npm audit and fix what is safe to fix
+api     mon-fri 18:00   Run all the tests, find out why the failed ones fail
+worker  every 2h        Look for new errors in logs/worker.log
+web     commit api      Check that the frontend still calls the API the way it works now
+```
+
+| When | Meaning |
+|---|---|
+| `every 30m`, `every 2h` | again and again, not more often than every 5 minutes |
+| `daily 09:00`, `mon-fri 09:00`, `mon,thu 09:00` | at this time. If the computer was asleep or the team closed, later on the same day |
+| `commit api` | new commits, pulls or merges on any branch of `api`'s project, whoever made them, once `api` is not working any more. The message lists them. At most six times an hour, and two agents can't wait for each other's commits |
+
+`herdr-team` starts a small background process with the team. It uses no tokens itself: it only sends the agent a message that starts with `[scheduled task, …]`. A task waits until its agent is free, and however often it came due meanwhile, it is given once. Edits of the file work at once, and a new line counts from the moment it appears. Delete the file to stop everything. The process also ends when no agent of the team has run for five minutes.
+
+```bash
+herdr-team --schedule app    # the tasks, when each was last given and comes next, mistakes in the file
+```
+
+This command also starts the process if the team is running without it, for example when you have just written the first schedule. What was given and when is in `~/.local/state/herdr-team/app/schedule.log`.
+
+An agent that has ended its turn counts as free, even if it waits for another agent or for your answer in the chat: a scheduled task can reach it in the middle of other work.
+
+> ⚠️ A scheduled task is carried out without you, with the permissions the agent has, and uses your limits each time.
+
+To start the next agent when another one finishes its part of a task, no schedule is needed: the agents hand work over themselves.
+
 ### Permissions
 
 Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, read the journal of its team and the sessions named in the journals. The lead may also write to the leads of other teams and list the teams (`herdr-team --teams`). The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
@@ -151,7 +182,7 @@ Each agent may write without confirmation only to members of its own team: `Bash
 
 ### Files and restarting
 
-The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the permissions and hooks in `<name>.settings.json` next to it, the journal in `journal.jsonl`, and the team roster in `team.tsv` (other teams learn about this team from it). The team name is the team file name without `.txt`. The message log for the graph is `~/.local/state/herdr-agent-graph/team-<team>.jsonl`.
+The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the permissions and hooks in `<name>.settings.json` next to it, the journal in `journal.jsonl`, when each scheduled task was last given in `schedule.json`, and the team roster in `team.tsv` (other teams learn about this team from it). The team name is the team file name without `.txt`. The message log for the graph is `~/.local/state/herdr-agent-graph/team-<team>.jsonl`.
 
 To restart an agent and keep its conversation, exit it (`/exit`) and run in the same pane:
 
@@ -168,7 +199,7 @@ Without `--settings` the permissions are lost and the session is no longer clear
 - An agent gets the team roster at startup. If you add a member, the new agent knows everyone, but the agents already running don't learn about it. To let them know, close them and run `herdr-team` again: the agents start with a clean context.
 - Agent names in herdr are shared by all teams: two `web` agents in different teams conflict.
 - When a new team starts, the leads of teams already running get permission to write to its lead. In testing, a lead that was already running replied to the new team without a restart. The team list in their prompt goes stale; they get a fresh one from `herdr-team --teams`.
-- After an update of herdr-team, run `./install.sh`, then `herdr-team` again, and restart the graph and the agents: those already running keep their old rules, hooks and status line.
+- After an update of herdr-team, run `./install.sh`, then `herdr-team` again, and restart the graph and the agents (the schedule: delete its file, wait ten seconds, put it back and run `herdr-team --schedule`): those already running keep their old rules, hooks and status line.
 - `/clear` and messages from the graph are typed into the agent's pane. If you are typing there at that very moment, they are added to your text.
 - An agent gets the rules at startup. Running `herdr-team` again updates the files, but agents already running see the new rules only after a restart (see [Files and restarting](#files-and-restarting)).
 
