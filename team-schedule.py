@@ -15,7 +15,8 @@ lead's folder. One task per line, AGENT WHEN TASK, # starts a comment:
 
 The file is read again on every step, so edits work at once. A task waits until its agent is free; however often it came
 due meanwhile, it is given once. "commit api": new commits, pulls and merges on any branch of api's project, whoever made
-them, once the agent api is not working any more. The process ends when the file is gone or no agent of the team has run for five minutes.
+them, once the agent api is not working any more. The process ends when the file is gone or no agent of the team has run for
+five minutes.
 """
 import fcntl
 import json
@@ -31,6 +32,7 @@ TEAMS = os.path.join(BASE, "herdr-team")
 HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
 STEP_S = float(os.environ.get("HERDR_TEAM_SCHEDULE_STEP") or 10)
 GONE_S = 300  # the team is closed: none of its agents has run for this long
+TRIES = 5  # a task that Herdr refuses to send this many times in a row waits for its next time
 PER_HOUR = 6  # a "commit" task is given at most this often: agents whose commits set each other off must not eat the limits
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
@@ -118,7 +120,7 @@ def leads_to(tasks, a, b):
 def load(team):
     """(tasks, errors), or None if there is no schedule."""
     try:
-        with open(schedule_path(team), encoding="utf-8") as f:
+        with open(schedule_path(team), encoding="utf-8", errors="replace") as f:
             return parse(f.read(), [name for name, _ in team_members(team)])
     except FileNotFoundError:
         return None
@@ -126,20 +128,30 @@ def load(team):
 
 # ── what is due ───────────────────────────────────────────────────────────────────────────────────────
 
-def commits(folder, since):
-    """[(time, "branch: what happened")] of the commits, pulls and merges in this repository after `since`. The branches'
-    reflogs know them all, also those made in other worktrees."""
+def git(folder, *args):
     try:
-        out = subprocess.run(["git", "-C", folder, "log", "-g", "--branches", "--date=unix", "--format=%gd%x09%h%x09%gs"],
-                             capture_output=True, text=True, errors="replace", timeout=20).stdout
+        return subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, errors="replace", timeout=20).stdout
     except (OSError, subprocess.SubprocessError):
-        return []
-    found = []
-    for line in out.splitlines():
-        m = re.match(r"(.*)@\{(\d+)\}\t(\S+)\t((?:commit|pull|merge)\b.*)", line)
-        if m and int(m[2]) > since:
-            found.append((int(m[2]), f"{m[3]} {re.sub('^(refs/)?heads/', '', m[1])}: {m[4]}"))
-    return sorted(found)
+        return ""
+
+
+def commits(folder, since):
+    """(what was committed, pulled or merged after `since` and changes something in this folder, the time up to which it has
+    looked). The repository may hold other projects too. The branches' reflogs know all of it, also what was done in other
+    worktrees."""
+    out = git(folder, "log", "-g", "--branches", "--date=unix", "--format=%gd%x09%H%x09%gs")
+    entries = [m.groups() for m in (re.match(r"(.*)@\{(\d+)\}\t(\w+)\t(.*)", line) for line in out.splitlines()) if m]
+    found, upto = [], since
+    for i, (ref, ts, new, what) in enumerate(entries):
+        if int(ts) <= since or not re.match(r"(commit|pull|merge|cherry-pick|revert|am)\b", what):
+            continue
+        upto = max(upto, int(ts))
+        old = next((e[2] for e in entries[i + 1:] if e[0] == ref), None)  # where the branch was before; None: its first commit
+        if old and not git(folder, "diff", "--name-only", old, new, "--", "."):
+            continue
+        span = f"{old[:9]}..{new[:9]}" if old and re.match("pull|merge", what) else new[:9]
+        found.append((int(ts), f"{span} {re.sub('^(refs/)?heads/', '', ref)}: {what}"))
+    return [text for _, text in sorted(found)], upto
 
 
 def slot(days, hour, minute, day):
@@ -148,36 +160,43 @@ def slot(days, hour, minute, day):
 
 
 def due(task, seen, now, folders, busy):
-    """None, or (commits to pass on, the moment up to which the task is then done with)."""
+    """(is it due, what is new in the repository, the moment up to which there is nothing more to look at)."""
     last = seen["last"]
+    if task["how"] == "commit":
+        if task["arg"] in busy or len([t for t in seen["given"] if now - t < 3600]) >= PER_HOUR:
+            return False, [], last
+        new, upto = commits(folders[task["arg"]], last)
+        return bool(new), new, upto
     if task["how"] == "every":
-        return ([], now) if now - last >= task["arg"] else None
-    if task["how"] == "clock":  # missed while the computer slept or the agent was busy: given later the same day
+        is_due = now - last >= task["arg"]
+    else:  # missed while the computer slept or the agent was busy: given later the same day
         at = slot(*task["arg"], datetime.fromtimestamp(now))
-        return ([], now) if at and last < at <= now else None
-    if task["arg"] in busy or len([t for t in seen["given"] if now - t < 3600]) >= PER_HOUR:
-        return None
-    done = commits(folders[task["arg"]], last)
-    return ([text for _, text in done], max(ts for ts, _ in done)) if done else None
+        is_due = bool(at and last < at <= now)
+    return is_due, [], now if is_due else last
 
 
-def upcoming(task, seen, now):
+def upcoming(task, seen, now, folders):
+    if due(task, seen, now, folders, set())[0]:
+        return f"as soon as {task['agent']} is free" + (f" and {task['arg']} is not working" if task["how"] == "commit" else "")
     if task["how"] == "commit":
         return f"when there are new commits in {task['arg']}"
     if task["how"] == "every":
-        return datetime.fromtimestamp(max(now, seen["last"] + task["arg"])).strftime("%a %H:%M")
-    today = datetime.fromtimestamp(now)
-    slots = (slot(*task["arg"], today + timedelta(days=d)) for d in range(8))
-    return next(datetime.fromtimestamp(at).strftime("%a %H:%M") for at in slots if at and (at > now or at > seen["last"]))
+        at = seen["last"] + task["arg"]
+    else:
+        days = (datetime.fromtimestamp(now) + timedelta(days=d) for d in range(8))
+        at = next(at for at in (slot(*task["arg"], day) for day in days) if at and at > now)
+    return datetime.fromtimestamp(at).strftime("%a %H:%M")
 
 
 def message(task, new, path):
-    text = f"[scheduled task, {task['when']}] {task['task']}\n"
+    when = f"new commits in {task['arg']}" if task["how"] == "commit" else task["when"]
+    text = f"[scheduled task, {when}] {task['task']}\n"
     if new:
         text += f"\nNew in the repository of \"{task['arg']}\":\n" + "\n".join(new[-20:]) + "\n"
     return text + (f"\nThe user has set up this task in advance, in {path}. Nobody waits for a reply to this message. Do the "
-                   "task by the team rules and record it in the team journal when it is finished. If it turns out that there "
-                   "is nothing to do, say so and end your turn without a journal entry.")
+                   "task by the team rules and record it in the team journal when it is finished, but not while you still wait "
+                   "for something in other work: recording may clear your session. If it turns out that there is nothing to do, "
+                   "say so and end your turn without a journal entry.")
 
 
 # ── the background process ────────────────────────────────────────────────────────────────────────────
@@ -214,38 +233,56 @@ def give(agent, text):
     """Sends the task to the agent. Returns what went wrong, None if it is sent."""
     try:
         done = subprocess.run([HERDR, "agent", "prompt", agent, text], capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.SubprocessError) as e:
+    except subprocess.TimeoutExpired:  # it may have arrived all the same: better lost than given over and over
+        log(f"{agent}: Herdr did not answer, the task may not have arrived")
+        return None
+    except OSError as e:
         return str(e)
     out = (done.stderr + done.stdout).strip()
     return None if done.returncode == 0 and "agent_blocked" not in out else out or "Herdr could not do it"
 
 
 def log(text):
-    print(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text, flush=True)
+    try:
+        print(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text, flush=True)
+    except OSError:  # the disk is full
+        pass
 
 
 def step(team, tasks, state, free, busy, now):
-    """Gives what is due to the agents that are free, one task per agent. Returns the new state, saved."""
+    """Gives what is due to the agents that are free, one task per agent. The state is saved first and then changed, so what
+    can't be noted is not given."""
+    def note(task, **news):
+        fresh = {**state, task["id"]: {**state[task["id"]], **news}}
+        write_state(team, fresh)
+        state.update(fresh)
+
     # a line that is new or has been changed starts counting from now
-    state = {t["id"]: state.get(t["id"]) or {"last": now, "given": []} for t in tasks}
-    write_state(team, state)
+    lines = {t["id"]: state.get(t["id"]) or {"last": now, "given": []} for t in tasks}
+    if lines != state:
+        write_state(team, lines)
+        state.clear()
+        state.update(lines)
     free, folders = set(free), dict(team_members(team))
     for t in tasks:
+        if t["agent"] not in free:
+            continue
         seen = state[t["id"]]
-        found = due(t, seen, now, folders, busy) if t["agent"] in free else None
-        if not found:
+        is_due, new, upto = due(t, seen, now, folders, busy)
+        if not is_due:
+            if upto > seen["last"]:  # there are commits, but not in this project
+                note(t, last=upto)
             continue
         free.discard(t["agent"])
-        before = dict(seen)
         # noted before it is sent: after a crash in between a task is lost, not given over and over
-        seen.update(last=found[1], given=[x for x in seen["given"] if now - x < 3600] + [now], at=now)
-        write_state(team, state)
-        wrong = give(t["agent"], message(t, found[0], schedule_path(team)))
+        note(t, last=upto, given=[x for x in seen["given"] if now - x < 3600] + [now], at=now, tried=0)
+        wrong = give(t["agent"], message(t, new, schedule_path(team)))
         if wrong:
-            state[t["id"]] = before
-            write_state(team, state)
-        log(f"{t['agent']}: {t['when']}: {t['task'][:80]}" + (f": not sent, will try again: {wrong[:200]}" if wrong else ""))
-    return state
+            tried = seen.get("tried", 0) + 1
+            again = tried < TRIES
+            note(t, last=seen["last"] if again else upto, given=seen["given"], at=seen.get("at"), tried=tried if again else 0)
+            wrong = f": not sent, {'will try again' if again else 'left until its next time'}: {wrong[:200]}"
+        log(f"{t['agent']}: {t['when']}: {t['task'][:80]}{wrong or ''}")
 
 
 def lock(team):
@@ -264,34 +301,44 @@ def run(team):
     if not held:
         return
     log("started")
-    state, was_free, alive, told = read_state(team), set(), time.time(), []
+    # the monotonic clock stands still while the computer sleeps: a night's sleep is not a closed team
+    state, was_free, alive, told = read_state(team), set(), time.monotonic(), []
     while True:
-        loaded = load(team)
-        if loaded is None:
-            log("the schedule is gone, stopped")
-            return
-        tasks, errors = loaded
-        if errors != told:
-            for e in errors:
+        try:
+            loaded = load(team)
+            if loaded is None:  # an editor that saves the file may have moved the old one away for a moment
+                time.sleep(1)
+                loaded = load(team)
+            if loaded is None:
+                log("the schedule is gone, stopped")
+                return
+            tasks, wrong = loaded
+            names = {n for n, _ in team_members(team)}
+            running = {n: s for n, s in (statuses() or {}).items() if n in names}
+            if running:
+                alive = time.monotonic()
+            elif time.monotonic() - alive > GONE_S:
+                log("the team is not running, stopped")
+                return
+            # free for two steps in a row: a session that has just finished its task is cleared a moment later
+            is_free = {n for n, s in running.items() if s in ("idle", "done")}
+            free, was_free = is_free & was_free, is_free
+            step(team, tasks, state, free, set(running) - is_free, time.time())
+        except OSError as e:  # say, the disk is full: the next step tries again
+            wrong = [f"nothing can be given now: {e}"]
+        if wrong != told:
+            for e in wrong:
                 log(e)
-            told = errors
-        names, now = {t for t, _ in team_members(team)}, time.time()
-        running = {n: s for n, s in (statuses() or {}).items() if n in names}
-        if running:
-            alive = now
-        elif now - alive > GONE_S:
-            log("the team is not running, stopped")
-            return
-        # free for two steps in a row: a session that has just finished its task is cleared a moment later
-        is_free = {n for n, s in running.items() if s in ("idle", "done")}
-        state = step(team, tasks, state, is_free & was_free, set(running) - is_free, now)
-        was_free = is_free
+            told = wrong
         time.sleep(STEP_S)
 
 
 def start(team):
-    if load(team) is None:
+    loaded = load(team)
+    if loaded is None:
         return
+    for e in loaded[1]:
+        print(f"{schedule_path(team)}: {e}")
     with open(os.path.join(TEAMS, team, "schedule.log"), "a") as out:
         subprocess.Popen([sys.executable, os.path.abspath(__file__), "run", team], stdin=subprocess.DEVNULL, stdout=out,
                          stderr=out, cwd="/", start_new_session=True)
@@ -304,18 +351,21 @@ def show(team):
               f"{team_members(team)[0][0]}  daily 09:00  Run npm audit and fix what is safe to fix")
         return
     tasks, errors = loaded
-    state, now = read_state(team), time.time()
+    state, now, folders = read_state(team), time.time(), dict(team_members(team))
     print(path)
     for t in tasks:
-        seen = state.get(t["id"]) or {"last": now}
+        seen = state.get(t["id"]) or {"last": now, "given": []}
         last = datetime.fromtimestamp(seen["at"]).strftime("%Y-%m-%d %H:%M") if seen.get("at") else "never"
-        print(f"\n{t['agent']} · {t['when']} · last: {last} · next: {upcoming(t, seen, now)}\n{t['task']}")
+        print(f"\n{t['agent']} · {t['when']} · last: {last} · next: {upcoming(t, seen, now, folders)}\n{t['task']}")
     for e in errors:
         print(f"\n⚠ {e}")
+    log_path = os.path.join(TEAMS, team, "schedule.log")
+    if os.path.exists(log_path):
+        print(f"\nWhat was given and when: {log_path}")
     held = lock(team)
     if held:
         held.close()
-        running = set(statuses() or {}) & {n for n, _ in team_members(team)}
+        running = set(statuses() or {}) & set(folders)
         if running:
             start(team)
         print("\nThe schedule " + ("was not being watched, started it." if running else "is not working now: the team is not running."))

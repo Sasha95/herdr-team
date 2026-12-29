@@ -214,21 +214,21 @@ web     commit api      Check that the frontend still calls the API the way it w
 
 | When | Meaning |
 |---|---|
-| `every 30m`, `every 2h` | again and again, not more often than every 5 minutes |
+| `every 30m`, `every 2h` | again and again, `5m` is the shortest. If the time has run out while the team was closed, soon after it starts |
 | `daily 09:00`, `mon-fri 09:00`, `mon,thu 09:00` | at this time. If the computer was asleep or the team closed, later on the same day |
-| `commit api` | new commits, pulls or merges on any branch of `api`'s project, whoever made them, once `api` is not working any more. The message lists them. At most six times an hour, and two agents can't wait for each other's commits |
+| `commit api` | new commits, pulls or merges on any branch that change something in the folder of `api`'s project, whoever made them, once `api` is not working any more. The message lists them. At most six times an hour, and two agents can't wait for each other's commits |
 
 `herdr-team` starts a small background process with the team. It uses no tokens itself: it only sends the agent a message that starts with `[scheduled task, …]`. A task waits until its agent is free, and however often it came due meanwhile, it is given once. Edits of the file work at once, and a new line counts from the moment it appears. Delete the file to stop everything. The process also ends when no agent of the team has run for five minutes.
 
 ```bash
-herdr-team --schedule app    # the tasks, when each was last given and comes next, mistakes in the file
+herdr-team --schedule app    # the tasks, when each was last given and what it waits for, mistakes in the file
 ```
 
 This command also starts the process if the team is running without it, for example when you have just written the first schedule. What was given and when is in `~/.local/state/herdr-team/app/schedule.log`.
 
-An agent that has ended its turn counts as free, even if it waits for another agent or for your answer in the chat: a scheduled task can reach it in the middle of other work.
+An agent that has ended its turn counts as free, even if it waits for another agent or for your answer in the chat: a scheduled task can reach it in the middle of other work. The message tells it not to record the task then, so that its session is not cleared.
 
-> ⚠️ A scheduled task is carried out without you, with the permissions the agent has, and uses your limits each time.
+> ⚠️ A scheduled task is carried out without you, with the permissions the agent has, and uses your limits each time. Whoever can change the file can give your agents tasks: the agents themselves too, and, if you keep it in a shared repository, everyone who commits there.
 
 To start the next agent when another one finishes its part of a task, no schedule is needed: the agents hand work over themselves.
 
@@ -257,8 +257,8 @@ Without `--settings` the permissions are lost and the session is no longer clear
 - An agent gets the team roster at startup. If you add a member, the new agent knows everyone, but the agents already running don't learn about it. To let them know, close them and run `herdr-team` again: the agents start with a clean context.
 - Agent names in herdr are shared by all teams: two `web` agents in different teams conflict.
 - When a new team starts, the leads of teams already running get permission to write to its lead. In testing, a lead that was already running replied to the new team without a restart. The team list in their prompt goes stale; they get a fresh one from `herdr-team --teams`.
-- After an update of herdr-team, run `./install.sh`, then `herdr-team` again, and restart the graph and the agents (the schedule: delete its file, wait ten seconds, put it back and run `herdr-team --schedule`): those already running keep their old rules, hooks and status line.
-- `/clear` and messages from the graph are typed into the agent's pane. If you are typing there at that very moment, they are added to your text.
+- After an update of herdr-team, run `./install.sh`, then `herdr-team` again, and restart the graph and the agents (the schedule: move its file away, wait half a minute, put it back and run `herdr-team --schedule`): those already running keep their old rules, hooks and status line.
+- `/clear`, scheduled tasks and messages from the graph are typed into the agent's pane. If you are typing there at that very moment, they are added to your text.
 - An agent gets the rules at startup. Running `herdr-team` again updates the files, but agents already running see the new rules only after a restart (see [Files and restarting](#files-and-restarting)).
 
 ## Multiple teams
