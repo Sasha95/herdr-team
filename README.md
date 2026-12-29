@@ -124,7 +124,7 @@ herdr-team --job app web "Export to CSV" worker "Job that builds the CSV" api "P
 1. The first agent gets its step. The others don't start yet.
 2. When the agent says it is done, the script runs the check of its project. If the check fails, nothing is recorded, the agent gets the output, fixes the problem and tries again. The next agent keeps waiting.
 3. When the check passes, the step goes to the journal, the lead gets a report, and the next agent gets its step together with what was done before. Nobody has to remember to hand it over.
-4. After the last step the lead checks the whole: does it do what you asked, do the parts fit together, does it work from one end to the other. What is wrong goes back to the agent whose part it is.
+4. After the last step the lead checks the whole: does it do what you asked, do the parts fit together, does it work from one end to the other. What is wrong goes back to the agent whose part it is. If the lead itself has the last step, it does both in one go.
 5. You get the final result from the lead. You don't review the steps in between.
 
 **The check** is the `test` and `build` scripts of the project's `package.json`, those that are there. For any other project, or to run something else, write it in the team file under the member (`none` turns the check off) and run `herdr-team` with that file again:

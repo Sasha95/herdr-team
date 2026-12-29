@@ -22,7 +22,7 @@
 #                                                --open: not finished, the user is clearing the session;
 #                                                --step: it was the agent's step of this job: run the check of its project
 #                                                and, if it passes, start the next step
-#        herdr-team --job TEAM LEAD "TITLE" NAME "TASK" [NAME "TASK"]...   start a job; its last step, the check of the whole, is the lead's
+#        herdr-team --job TEAM LEAD "TITLE" NAME "TASK" [NAME "TASK"]...   start a job; at its end the lead checks the whole
 #        herdr-team --hook-start TEAM NAME       SessionStart: note the new session, show the latest finished work
 #        herdr-team --hook-compact TEAM NAME     PreCompact: what to put in the summary; PostCompact: write it to the journal
 #        herdr-team --hook-stop TEAM NAME        Stop: deliver what the agent could not take before; clear the session if the turn ended with --done, the lead's with --open
@@ -74,7 +74,8 @@ record() {
 }
 
 # jobs: $root/TEAM/jobs/JOB.json, {id, title, at: the current step from 0, steps: [{agent, task, result}], stopped}.
-# It is over when "at" is past the last step. "failed" of a step: how many times its check did not pass. The last step is the lead's: the check of the whole job.
+# It is over when "at" is past the last step. "failed" of a step: how many times its check did not pass. The last step is the lead's:
+# the check of the whole job, after its own "task" if it has one there.
 # my_steps TEAM NAME: the numbers of the jobs whose current step is this agent's
 my_steps() {
   for f in "$root/$1"/jobs/*.json; do
@@ -97,16 +98,17 @@ check_of() {
 # step_text TEAM JOB: the message that starts the current step
 step_text() {
   jq -r --arg self "$self" --arg team "$1" --arg check "$(check_of "$1" "$(jq -r '.steps[.at].agent' "$root/$1/jobs/$2.json")")" '
-    (.steps | length - 1) as $n | .at as $i | .steps[$i] as $s
+    (.steps | length - 1) as $n | .at as $i | .steps[$i] as $s | ($s.agent == .steps[$n].agent) as $lead
     | "[job \(.id), \(if $i == $n then "final check" else "step \($i + 1) of \($n)" end)] \(.title)\n\n"
+      + if $s.task then "Your step, in \(if $lead then "your own words" else "the words of the lead" end):\n\($s.task)" else "All the steps are finished." end
       + if $i == $n then
-          "All the steps are finished. Check the result as a whole before the user sees it: does it do what the user asked, do the parts fit each other (contracts, names, types), do the tests and the build pass, does it work from one end to the other. If something is wrong, send it to the agent whose part it is (\"[from \($s.agent), reply needed]\"), wait for the fix and check again."
-        else "Your step, in the words of the lead:\n\($s.task)" end
+          "\(if $s.task then "\n\nIt is the last one. After it check" else " Check" end) the result as a whole before the user sees it: does it do what the user asked, do the parts fit each other (contracts, names, types), do the tests and the build pass, does it work from one end to the other. If something is wrong, send it to the agent whose part it is (\"[from \($s.agent), reply needed]\"), wait for the fix and check again."
+        else "" end
       + (if $i > 0 then "\n\nWhat was done before:" + ([.steps[:$i][] | "\n- \(.agent): \(.result)"] | join("")) else "" end)
       + if $i == $n then
           "\n\nWhen all of it works, tell the user the final result, then record it with the last command of the turn: "
         else
-          "\n\nThe next step builds on yours, so check your part first. If you can\u0027t finish it, or what was done before is wrong, don\u0027t record it: write to the lead \"\(.steps[$n].agent)\" and wait. When it is finished, don\u0027t hand it over or report to anyone yourself: record it with the last command of the turn, the lead is told and the next step starts by itself. In the summary give what the next agent needs (contract, paths): "
+          "\n\nThe next step builds on yours, so check your part first. If you can\u0027t finish it, or what was done before is wrong, don\u0027t record it: \(if $lead then "settle it with the agent whose part it is; if the team can\u0027t, tell the user" else "write to the lead \"\(.steps[$n].agent)\" and wait" end). When it is finished, \(if $lead then "record it with the last command of the turn:" else "don\u0027t hand it over or report to anyone yourself: record it with the last command of the turn, the lead is told and" end) the next step starts by itself. In the summary give what the next agent needs (contract, paths): "
         end
       + "\($self) --done \($team) \($s.agent) --step \(.id) \"<summary>\""
       + if $check == "" then "" else
@@ -289,8 +291,9 @@ $4"
     [ -e "$root/$team/jobs/$id.json" ] || { echo "herdr-team: cannot write to $root/$team/jobs" >&2; exit 1; }
     id=$((id + 1))
   done
+  # a job that ends with a step of the lead gets no other one for the check: the lead would check everything twice
   printf '%s' "$steps" | jq --argjson id "$id" --arg title "$title" --arg lead "$name" \
-    '{id: $id, title: $title, at: 0, steps: (. + [{agent: $lead, task: "check the whole job"}])}' > "$root/$team/jobs/$id.json" || exit 1
+    '{id: $id, title: $title, at: 0, steps: (if .[-1].agent == $lead then . else . + [{agent: $lead}] end)}' > "$root/$team/jobs/$id.json" || exit 1
   echo "Job $id is started. You get a report after each step and the final check at the end."
   start_step "$team" "$id" "$name"
   exit 0
@@ -303,7 +306,7 @@ $4"
     sort_by(.id) | ([.[] | select(over)][-10:] + [.[] | select(over | not)])
     | if . == [] then "No jobs yet." else .[] | . as $j
       | "job \(.id)\(if .stopped then " · stopped" elif over then " · finished" else "" end): \(.title)",
-        (.steps | to_entries[] | "  \(if .key < $j.at then "✓" elif .key == $j.at and ($j.stopped | not) then "▶" else "○" end) \(.value.agent): \(.value.task | split("\n")[0])") end'
+        (.steps | to_entries[] | "  \(if .key < $j.at then "✓" elif .key == $j.at and ($j.stopped | not) then "▶" else "○" end) \(.value.agent): \(.value.task // "check the whole job" | split("\n")[0])") end'
   exit 0
   ;;
 --stop-job)
