@@ -147,7 +147,7 @@ herdr-team --jobs app         # ✓ finished, ▶ in progress, ○ not started
 herdr-team --stop-job app 3   # the next steps don't start, the agent at work is told to stop
 ```
 
-The steps of a job go strictly one after another. The lead hands out independent parts by ordinary messages, so they run at the same time. The messages of a job are sent by the script, so the graph does not draw them as arrows; finished steps are in its feed.
+The steps of a job go strictly one after another. The lead hands out independent parts by ordinary messages, so they run at the same time. The messages of a job are sent by the script, so the graph does not draw them as arrows; finished steps are in its feed. The jobs are kept in `~/.local/state/herdr-team/<team>/jobs/`, the checks from the team file in `checks.tsv` next to it.
 
 ### Journal and clean sessions
 
@@ -188,7 +188,7 @@ Each agent may write without confirmation only to members of its own team: `Bash
 
 ### Files and restarting
 
-The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the permissions and hooks in `<name>.settings.json` next to it, the journal in `journal.jsonl`, the jobs in `jobs/`, the checks from the team file in `checks.tsv`, and the team roster in `team.tsv` (other teams learn about this team from it). The team name is the team file name without `.txt`. The message log for the graph is `~/.local/state/herdr-agent-graph/team-<team>.jsonl`.
+The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the permissions and hooks in `<name>.settings.json` next to it, the journal in `journal.jsonl`, and the team roster in `team.tsv` (other teams learn about this team from it). The team name is the team file name without `.txt`. The message log for the graph is `~/.local/state/herdr-agent-graph/team-<team>.jsonl`.
 
 To restart an agent and keep its conversation, exit it (`/exit`) and run in the same pane:
 

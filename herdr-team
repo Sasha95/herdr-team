@@ -417,7 +417,7 @@ team_here() {
   done
 }
 
-case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --clear TEAM NAME | --jobs TEAM | --stop-job TEAM JOB" >&2; exit 2 ;; esac
+case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --clear TEAM NAME" >&2; exit 2 ;; esac
 if [ $# -gt 0 ]; then
   team=$1
   label=$(basename "$team" .txt)
@@ -466,7 +466,7 @@ Team rules:
 2. If the task spans several projects, do your part and hand the rest to the owners, each their own part: what is already done, the contract (endpoints, fields, types, request and response examples), file paths and exactly what is needed from them. If your part depends on someone else's, ask for it first and continue when the reply arrives.
 3. You may read another project to understand the contract, but only its own agent may change it. Don't delegate work in another project to subagents.
 4. If you changed something others depend on (APIs, shared types, environment variables, routes), immediately tell those affected what changed and where.
-5. A message that starts with "[from X]" or "[from X, reply needed]" came from agent X, not from the user. Carry out its task by these same rules; when done, reply in one message to whoever is waiting for the result (X or the agent X named), if anyone is. When forwarding such a task, say who is waiting for the result. If it is a report, continue your work taking it into account. Don't reply to reports and acknowledgements and don't say thanks, or the agents will loop. Don't return a task to the sender without doing your part. A message that starts with "[job N" is about a job your lead started: do the step it gives you and finish it the way it says, nobody else waits for a reply.
+5. A message that starts with "[from X]" or "[from X, reply needed]" came from agent X, not from the user. Carry out its task by these same rules; when done, reply in one message to whoever is waiting for the result (X or the agent X named), if anyone is. When forwarding such a task, say who is waiting for the result. If it is a report, continue your work taking it into account. Don't reply to reports and acknowledgements and don't say thanks, or the agents will loop. Don't return a task to the sender without doing your part.
 EOF
   if [ "$1" = "$lead" ]; then
     cat <<EOF
@@ -481,7 +481,7 @@ EOF
   if [ "$1" = "$lead" ]; then after="Your own session is not cleared after it."
   else after="End your turn after it: the session is cleared, and what is not in the summary is gone from your memory."; fi
   cat <<EOF
-7. When a task is finished, its result is sent to whoever is waiting and you wait for nothing yourself, record it in the team journal with the last command of the turn: $self --done $label $1 "<summary>". ${after} Write up to ten lines: what was asked and by whom, what you did, decisions and their reasons, changed contracts, how it was checked, what is left; then the main files, one per line as "path: what changed there and why" (the user sees these lines next to the diff of the file). Don't record while you wait for an agent, for the user's decision or for a running command, and don't record a mere answer or a report you have read. A message that starts with "[herdr-team]" is the user clearing your session from the team graph: do what it says at once.
+7. When a task is finished, its result is sent to whoever is waiting and you wait for nothing yourself, record it in the team journal with the last command of the turn: $self --done $label $1 "<summary>". ${after} Write up to ten lines: what was asked and by whom, what you did, decisions and their reasons, changed contracts, how it was checked, what is left; then the main files, one per line as "path: what changed there and why" (the user sees these lines next to the diff of the file). Don't record while you wait for an agent, for the user's decision or for a running command, and don't record a mere answer or a report you have read. A message that starts with "[herdr-team]" is the user clearing your session from the team graph: do what it says at once. A message that starts with "[job N" is about a job your lead started: do the step it gives you and finish it the way it says, nobody else waits for a reply.
 8. The journal knows who did what and in which session: $self --journal $label [word]. An agent's memory starts over after each task, so continue finished work from its journal entry. If the entry is not enough to understand the problem, or the first fix didn't work, don't guess: read what happened in the old session and find what got lost: $self --session <session id> [word] (the conversation in short, or only the parts with that word).
 EOF
   if [ "$1" = "$lead" ]; then
