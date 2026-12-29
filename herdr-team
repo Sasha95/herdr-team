@@ -10,6 +10,7 @@
 #        herdr-team --teams                      list the teams started on this machine, lead first
 #        herdr-team --journal TEAM [WORD]        finished tasks: the latest 20, or all that mention WORD
 #        herdr-team --session ID [WORD]          a session from a journal in short, or the parts that mention WORD
+#        herdr-team --schedule TEAM              tasks the agents get by the clock or after another agent, see team-schedule.py
 #        herdr-team --clear TEAM NAME            have the agent write down what is open, then clear its session
 # used by the agents and their hooks:
 #        herdr-team --done TEAM NAME [--open] "SUMMARY"   write a finished task to the journal (or SUMMARY on stdin);
@@ -26,6 +27,7 @@ herdr=${HERDR_BIN_PATH:-herdr}
 root="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-team"
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 graph="$HOME/.claude/hooks/agent-graph.py"
+schedule="$HOME/.claude/hooks/team-schedule.py"
 tab=$(printf '\t')
 
 # teams: TEAM<TAB>NAME<TAB>PATH<TAB>ROLE of every team started here, each team's lead first
@@ -102,6 +104,10 @@ case $1 in
     tail -n 20 "$root/$2/journal.jsonl" | entries
   fi
   exit 0
+  ;;
+--schedule)
+  [ -f "$schedule" ] || { echo "herdr-team: run install.sh first, $schedule is missing" >&2; exit 1; }
+  exec python3 "$schedule" show "$2"
   ;;
 --session)
   # only sessions from the journals: the agents may run this without confirmation
@@ -230,7 +236,7 @@ team_here() {
   done
 }
 
-case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --clear TEAM NAME" >&2; exit 2 ;; esac
+case $1 in -*) echo "usage: herdr-team [TEAM_FILE] | --teams | --journal TEAM [WORD] | --session ID [WORD] | --schedule TEAM | --clear TEAM NAME" >&2; exit 2 ;; esac
 if [ $# -gt 0 ]; then
   team=$1
   label=$(basename "$team" .txt)
@@ -260,6 +266,8 @@ members=$(grep -v -E '^[[:space:]]*(#|$)' "$team" |
   awk -v home="$HOME" '{ n = $1; p = $2; sub(/^~/, home, p); $1 = $2 = ""; sub(/^ +/, ""); print n "\t" p "\t" $0 }')
 lead=$(printf '%s\n' "$members" | head -n 1 | cut -f1)
 printf '%s\n' "$members" > "$dir/team.tsv"
+# the schedule is next to the team file: app.schedule.txt by app.txt
+[ "$team" = "$dir/team.tsv" ] || printf '%s\n' "$(cd "$(dirname "$team")" && pwd)/$label.schedule.txt" > "$dir/schedule.path"
 # TEAM<TAB>LEAD of the other teams
 leads=$(teams | awk -F'\t' -v t="$label" '$1 != t && !seen[$1]++ { print $1 "\t" $2 }')
 
@@ -392,6 +400,8 @@ printf '%s\n' "$leads" | while IFS=$tab read -r t l; do
     | .permissions.allow = $a + (["Bash(herdr agent prompt \($n):*)", "Bash(herdr agent wait \($n):*)"] - $a)' "$f") &&
     printf '%s\n' "$new" > "$f"
 done
+
+[ -f "$schedule" ] && python3 "$schedule" start "$label"
 
 # the user watches the agents start; what came of it is in start.log
 if $attach; then exec "$herdr"; fi

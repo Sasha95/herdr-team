@@ -10,8 +10,8 @@ done
 
 # 1. the hook script and the team graph it logs for
 mkdir -p "$HOME/.claude/hooks"
-cp agent-graph.sh agent-graph.py "$HOME/.claude/hooks/"
-echo "hook: ~/.claude/hooks/agent-graph.sh, team graph: ~/.claude/hooks/agent-graph.py"
+cp agent-graph.sh agent-graph.py team-schedule.py "$HOME/.claude/hooks/"
+echo "hook: ~/.claude/hooks/agent-graph.sh, team graph: ~/.claude/hooks/agent-graph.py, schedule: ~/.claude/hooks/team-schedule.py"
 
 # 2. Claude Code runs it on PreToolUse (Bash), SubagentStart and SubagentStop
 settings=$HOME/.claude/settings.json
