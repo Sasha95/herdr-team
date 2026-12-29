@@ -163,18 +163,19 @@ case $1 in
     id=$((id + 1))
   done
   jq -n --argjson id "$id" --arg agent "$3" --arg text "$4" '{id: $id, ts: (now * 1000 | floor / 1000), agent: $agent, text: $text}' > "$root/$2/problems/$id.json" || exit 1
-  # Herdr exits with 0 also when it has shown nothing: the answer says why. Right after another notification it only has to wait
+  # Herdr exits with 0 also when it has done nothing: the answer says why. "shown" is at least a sound: pop-ups are off by default.
+  # Right after another notification it only has to wait
   for _ in 1 2 3; do
     why=$("$herdr" notification show "$2: $3 needs your decision" --body "$(printf '%s\n' "$4" | grep . | head -n 1 | cut -c1-200)" --sound request </dev/null 2>/dev/null |
       jq -r '.result | if .shown then "shown" else .reason // empty end' 2>/dev/null)
     [ "$why" = rate_limited ] || break
     sleep "${HERDR_TEAM_NOTIFY_DELAY:-1.5}"
   done
-  told="the user is told already"
-  if [ "$why" = shown ]; then echo "Serious problem $id: the user is told."
+  told="the user is alerted already"
+  if [ "$why" = shown ]; then echo "Serious problem $id is in the team graph, and Herdr has alerted the user."
   else
-    told="it is in the team graph, but the user got no notification: mention it when you talk to them"
-    echo "Serious problem $id is saved, but Herdr has not shown a notification (${why:-no answer}): the user sees it in the team graph."
+    told="it is in the team graph, but Herdr has not alerted the user: mention it when you talk to them"
+    echo "Serious problem $id is in the team graph, but Herdr has not alerted the user (${why:-no answer})."
   fi
   is_lead "$2" "$3" || send "$2" "$(head -n 1 "$root/$2/team.tsv" | cut -f1)" null "[from $3] Serious problem $id, $told. Don't report it again. If you can solve it without them, tell me how; else go on with what doesn't depend on it.
 
