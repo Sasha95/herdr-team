@@ -569,16 +569,16 @@ test("a serious problem reaches the user and the lead, and stays open until it i
   calls();
   assert.strictEqual(run("--problems", "app"), "No serious problems.\n");
   const text = "The `key` is in git\nRevoke it?";
-  assert.match(run("--serious", "app", "api", text), /^Serious problem 1: the user is told\.\n[^]*--solved app api 1 "<how>"\n$/);
+  assert.match(run("--serious", "app", "api", text), /^Serious problem 1 is in the team graph, and Herdr has alerted the user\.\n[^]*--solved app api 1 "<how>"\n$/);
   let out = calls();
   assert.match(out, /^notification show app: api needs your decision --body The `key` is in git --sound request\n/);
-  assert.match(out, /\nagent prompt web \[from api\] Serious problem 1, the user is told already[^]*Revoke it\?\n$/);
+  assert.match(out, /\nagent prompt web \[from api\] Serious problem 1, the user is alerted already[^]*Revoke it\?\n$/);
   assert.match(run("--serious", "app", "api", text), /This is serious problem 1 already/); // once
   assert.strictEqual(calls(), "");
 
   // the lead's own: nobody else to tell; an older herdr has no notifications
   fs.writeFileSync(path.join(home, "old"), "");
-  assert.match(run("--serious", "app", "web", "Needs a paid plan"), /problem 2 is saved, but Herdr has not shown a notification \(no answer\)/);
+  assert.match(run("--serious", "app", "web", "Needs a paid plan"), /problem 2 is in the team graph, but Herdr has not alerted the user \(no answer\)/);
   assert.ok(!calls().includes("agent prompt"));
 
   // a new session and a finished task remember it: an agent its own, the lead all of them
@@ -593,23 +593,23 @@ test("a serious problem reaches the user and the lead, and stays open until it i
   assert.strictEqual(run("--solved", "app", "web", "1", "revoked"), "Serious problem 1 is solved.\n");
   assert.strictEqual(run("--solved", "app", "api", "1"), "Serious problem 1 is solved already.\n");
   assert.match(run("--problems", "app"), /^✓ 1 · [^\n]* · api\nThe `key` is in git\nRevoke it\?\nSolved [^\n]* by web: revoked\n\n⚠ 2 · [^\n]* · web\nNeeds a paid plan\n\n$/);
-  // right after another one Herdr shows nothing for a moment: tried again, and never called shown when it was not
+  // right after another one Herdr shows nothing for a moment: tried again, and never called an alert when it was not
   fs.rmSync(path.join(home, "old"));
   calls();
   const toast = (why) => fs.writeFileSync(path.join(home, "toast"), why);
   const shows = () => calls().match(/^notification show/gm).length;
   toast("rate_limited");
-  assert.match(run("--serious", "app", "web", "Third"), /problem 3: the user is told/);
+  assert.match(run("--serious", "app", "web", "Third"), /problem 3 is in the team graph, and Herdr has alerted the user/);
   assert.strictEqual(shows(), 2);
   fs.writeFileSync(path.join(home, "always"), "");
   toast("rate_limited");
-  assert.match(run("--serious", "app", "web", "Fourth"), /problem 4 is saved, but Herdr has not shown a notification \(rate_limited\)/);
+  assert.match(run("--serious", "app", "web", "Fourth"), /problem 4 is in the team graph, but Herdr has not alerted the user \(rate_limited\)/);
   assert.strictEqual(shows(), 3);
   toast("disabled");
   assert.match(run("--serious", "app", "web", "Fifth"), /\(disabled\)/);
   assert.strictEqual(shows(), 1);
   run("--serious", "app", "api", "Sixth");
-  assert.match(calls(), /agent prompt web \[from api\] Serious problem 6, it is in the team graph, but the user got no notification/);
+  assert.match(calls(), /agent prompt web \[from api\] Serious problem 6, it is in the team graph, but Herdr has not alerted the user/);
   assert.throws(() => run("--serious", "app", "nobody", "x"), /no agent "nobody"/);
   assert.throws(() => run("--serious", "app", "api", " "), /usage/);
 });
