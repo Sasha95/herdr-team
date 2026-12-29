@@ -151,7 +151,7 @@ case $1 in
   teammate "$2" "$3" || { echo "herdr-team: no agent \"$3\" in team \"$2\"" >&2; exit 1; }
   [ $# -eq 4 ] && [ -n "$(printf '%s' "$4" | tr -d '[:space:]')" ] || { echo 'usage: herdr-team --serious TEAM NAME "TEXT"' >&2; exit 2; }
   same=$(open_problems "$2" "$3" | jq -r --arg n "$3" --arg text "$4" 'select(.agent == $n and .text == $text) | .id' | head -n 1)
-  [ -z "$same" ] || { echo "The user has been told already: serious problem $same. End your turn and wait for the answer."; exit 0; }
+  [ -z "$same" ] || { echo "This is serious problem $same already, it is in the team graph. End your turn and wait for the answer."; exit 0; }
   mkdir -p "$root/$2/problems" || exit 1
   id=1
   until (set -C; : > "$root/$2/problems/$id.json") 2>/dev/null; do
@@ -164,11 +164,15 @@ case $1 in
     why=$("$herdr" notification show "$2: $3 needs your decision" --body "$(printf '%s\n' "$4" | grep . | head -n 1 | cut -c1-200)" --sound request </dev/null 2>/dev/null |
       jq -r '.result | if .shown then "shown" else .reason // empty end' 2>/dev/null)
     [ "$why" = rate_limited ] || break
-    sleep "${HERDR_TEAM_NOTIFY_DELAY:-3}"
+    sleep "${HERDR_TEAM_NOTIFY_DELAY:-1.5}"
   done
+  told="the user is told already"
   if [ "$why" = shown ]; then echo "Serious problem $id: the user is told."
-  else echo "Serious problem $id is saved, but Herdr has not shown a notification (${why:-no answer}): the user sees it in the team graph."; fi
-  is_lead "$2" "$3" || send "$2" "$(head -n 1 "$root/$2/team.tsv" | cut -f1)" null "[from $3] Serious problem $id, the user is told already, don't report it again. If you can solve it without them, tell me how; else go on with what doesn't depend on it.
+  else
+    told="it is in the team graph, but the user got no notification: mention it when you talk to them"
+    echo "Serious problem $id is saved, but Herdr has not shown a notification (${why:-no answer}): the user sees it in the team graph."
+  fi
+  is_lead "$2" "$3" || send "$2" "$(head -n 1 "$root/$2/team.tsv" | cut -f1)" null "[from $3] Serious problem $id, $told. Don't report it again. If you can solve it without them, tell me how; else go on with what doesn't depend on it.
 
 $4"
   echo "Tell the user the same in your answer, end your turn and wait for the decision. When it is over: $self --solved $2 $3 $id \"<how>\""

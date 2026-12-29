@@ -559,7 +559,7 @@ test("a serious problem reaches the user and the lead, and stays open until it i
   let out = calls();
   assert.match(out, /^notification show app: api needs your decision --body The `key` is in git --sound request\n/);
   assert.match(out, /\nagent prompt web \[from api\] Serious problem 1, the user is told already[^]*Revoke it\?\n$/);
-  assert.match(run("--serious", "app", "api", text), /told already: serious problem 1/); // once
+  assert.match(run("--serious", "app", "api", text), /This is serious problem 1 already/); // once
   assert.strictEqual(calls(), "");
 
   // the lead's own: nobody else to tell; an older herdr has no notifications
@@ -594,6 +594,8 @@ test("a serious problem reaches the user and the lead, and stays open until it i
   toast("disabled");
   assert.match(run("--serious", "app", "web", "Fifth"), /\(disabled\)/);
   assert.strictEqual(shows(), 1);
+  run("--serious", "app", "api", "Sixth");
+  assert.match(calls(), /agent prompt web \[from api\] Serious problem 6, it is in the team graph, but the user got no notification/);
   assert.throws(() => run("--serious", "app", "nobody", "x"), /no agent "nobody"/);
   assert.throws(() => run("--serious", "app", "api", " "), /usage/);
 });
