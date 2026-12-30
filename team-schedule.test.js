@@ -23,6 +23,7 @@ case "$1 $2" in
   "agent prompt")
     if [ -f '${home}/blocked' ]; then echo '{"error":{"code":"agent_blocked"}}'; exit 1; fi
     printf '%s\\n%s\\n---\\n' "$3" "$4" >> '${home}/prompts' ;;
+  "agent read") [ -f '${home}/typing' ] && printf '────\\n❯ half a sentence\\n────\\n' ;;
 esac
 `,
     { mode: 0o755 },
@@ -84,6 +85,18 @@ print(s.due(t, {"last": ts("${last}"), "given": []}, ts("${now}"), {}, set())[0]
   assert.ok(!at("tue-sun 09:00", "2026-12-27T09:00:05", "2026-12-28T10:00:00"));
   assert.ok(!at("every 2h", "2026-12-28T09:00:00", "2026-12-28T10:59:00"));
   assert.ok(at("every 2h", "2026-12-28T09:00:00", "2026-12-28T11:00:00"));
+});
+
+test("a task waits while the user is writing to its agent", () => {
+  const { home, prompts, py } = setup("web every 1h Look at the logs\n");
+  const step = (now) => py(`tasks, _ = s.load("app"); s.step("app", tasks, s.read_state("app"), {"web"}, set(), ${now})`);
+  step(1e9); // the line starts counting
+  fs.writeFileSync(path.join(home, "typing"), "");
+  step(1e9 + 7200);
+  assert.deepStrictEqual(prompts(), []);
+  fs.rmSync(path.join(home, "typing"));
+  step(1e9 + 7300);
+  assert.strictEqual(prompts().length, 1);
 });
 
 test("the background process: a due task waits for a free agent, is given once, and is sent again if it did not go through", async () => {

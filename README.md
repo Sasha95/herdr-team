@@ -106,6 +106,8 @@ Each agent gets the team roster and the rules in its system prompt (full text in
 
 Agents write to each other with `herdr agent prompt <name> "[from web] …"`. The message arrives even if the recipient is busy. The `[from X]` prefix tells an agent's message apart from yours. An agent that waits for an answer writes `[from X, reply needed]`: from this the graph knows who waits for whom.
 
+While you are typing in an agent's pane, nothing is typed into it. A message from another agent waits until you have sent yours: the sender's command pauses for up to five minutes, then it is refused and the sender sends it again later. A job message, or one the agent could not take, comes with your message instead, or by itself once you have deleted your text. Scheduled tasks and reminders wait too, and the `/clear` after a finished task is skipped: the agent keeps its context. herdr-team reads the input box through the team graph, so this needs the graph installed by `./install.sh`.
+
 An example with three agents. Agent `web` was given the task "Let users export their data to CSV":
 1. `web` added an Export button and handed out the rest. It asked `worker` for a job that builds the CSV file and said that `api` was waiting for the result. It asked `api` for a `POST /exports` endpoint that starts the job.
 2. `worker` added the job and wrote to `api`.
@@ -258,7 +260,7 @@ Without `--settings` the permissions are lost and the session is no longer clear
 - Agent names in herdr are shared by all teams: two `web` agents in different teams conflict.
 - When a new team starts, the leads of teams already running get permission to write to its lead. In testing, a lead that was already running replied to the new team without a restart. The team list in their prompt goes stale; they get a fresh one from `herdr-team --teams`.
 - After an update of herdr-team, run `./install.sh`, then `herdr-team` again, and restart the graph and the agents (the schedule: move its file away, wait half a minute, put it back and run `herdr-team --schedule`): those already running keep their old rules, hooks and status line.
-- `/clear`, scheduled tasks and messages from the graph are typed into the agent's pane. If you are typing there at that very moment, they are added to your text.
+- herdr-team looks at the agent's input box just before it types into it. A key you press in that same instant can still land in the middle of a message.
 - An agent gets the rules at startup. Running `herdr-team` again updates the files, but agents already running see the new rules only after a restart (see [Files and restarting](#files-and-restarting)).
 
 ## Multiple teams
@@ -353,7 +355,7 @@ When an agent is `stuck`, the graph writes to the one it depends on, so you don'
 - It is sent when that agent has been quiet for a minute, and again every 10 minutes, three times at most per question. After that the graph only keeps blinking, and it is up to you.
 - An agent is not reminded if you stopped it (`x` or `Esc`) or cleared its context with work still open: it waits for you. Nor if more than an hour has passed since the question and since the agent last worked, so a team started the next day is not woken by yesterday's questions.
 - Nobody is reminded while the graph is closed, and agents of another team never are: the graph can't tell what they are doing. An agent that is not running isn't either.
-- The reminder is typed into the agent's pane. If you are typing there at that very moment, it is added to your text.
+- The reminder waits while you are typing in the agent's pane.
 
 To turn reminders off, set `HERDR_TEAM_REMIND=0` before starting the graph. The sent ones are in `~/.local/state/herdr-agent-graph/reminders-<team>.jsonl`.
 

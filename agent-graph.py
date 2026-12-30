@@ -8,6 +8,7 @@
   agent-graph.py log SENDER          hook side: Claude Code PreToolUse JSON on stdin -> team message log
   agent-graph.py statusline [TEAM NAME]  Claude Code statusLine of a teammate: branch and context use -> state file,
                                      sidebar tokens $branch and $ctx, and the status line itself
+  agent-graph.py typing AGENT       "typing" if the user has started a message in the agent's input box, else "free"
   agent-graph.py selftest
 
 A team is ~/.local/state/herdr-team/<team>/ (written by herdr-team): <agent>.md per teammate, team.tsv in team order,
@@ -309,8 +310,65 @@ def said(done):
         return clean(out)
 
 
+SGR = re.compile(r"\x1b\[([0-9;]*)m")
+
+
+def typed(screen):
+    """What the user has typed in Claude Code's input box, from the pane with its colours (herdr agent read --format ansi).
+    The box is the line that starts with ❯ right under a rule; dim or grey text in it is a hint, not the user's."""
+    lines = [line.rstrip("\r") for line in screen.split("\n")]
+    plain = [SGR.sub("", line) for line in lines]
+    rule = lambda i: plain[i].strip().startswith("─")
+    box = next((i for i in range(len(lines) - 1, 0, -1) if plain[i].startswith("❯") and rule(i - 1)), None)
+    if box is None:
+        return ""
+    text, dim, grey = [], False, False
+    for i in range(box, len(lines)):
+        if i > box and rule(i):
+            break
+        for n, part in enumerate(SGR.split(lines[i])):  # text, codes, text, codes, …
+            if n % 2:
+                dim, grey = shade(part, dim, grey)
+            elif not (dim or grey):
+                text.append(part)
+        text.append("\n")
+    return "".join(text).replace("❯", "", 1).strip()
+
+
+def shade(codes, dim, grey):
+    """dim, grey: how the text goes on after these SGR codes."""
+    c, i = codes.split(";"), 0
+    while i < len(c):
+        x = c[i]
+        if x in ("", "0"):
+            dim = grey = False
+        elif x in ("2", "22"):
+            dim = x == "2"
+        elif x in ("38", "48", "58"):  # a colour by number or by RGB: its own numbers are not codes
+            rgb = c[i + 2:i + 5] if c[i + 1:i + 2] == ["2"] else []
+            if x == "38":
+                grey = len(rgb) == 3 and rgb[0] == rgb[1] == rgb[2] and rgb[0].isdigit() and 40 <= int(rgb[0]) < 200
+            i += 4 if c[i + 1:i + 2] == ["2"] else 2
+        elif x.isdigit() and (30 <= int(x) <= 39 or 90 <= int(x) <= 97):
+            grey = x == "90"
+        i += 1
+    return dim, grey
+
+
+def typing(agent):
+    """Has the user started a message in the agent's input box? What is typed there now would be added to it."""
+    try:
+        done = subprocess.run([HERDR, "agent", "read", agent, "--source", "visible", "--format", "ansi"],
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and bool(typed(done.stdout))
+
+
 def tell(*command):
     """herdr agent prompt | send-keys …: returns what went wrong, None if it is done."""
+    if command[0] == "prompt" and typing(command[1]):
+        return "you have started a message in its pane: send it or clear it there first"
     try:
         done = subprocess.run([HERDR, "agent", *command], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError) as e:
@@ -935,6 +993,8 @@ class View:
                 "user. Don't reply to this reminder itself."])
 
     def send_reminder(self, name, asked, text, now):
+        if typing(name):  # it would be added to what the user is writing to it: the next check tries again
+            return
         path = reminders_path(self.team)
         os.makedirs(LOGS, exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:
@@ -1439,6 +1499,14 @@ def selftest():
     assert prompts("herdr agent wait search-web --until idle; herdr pane run w1:p2 'ls'") == []
     assert prompts("echo 'herdr agent prompt x y'") == []
     assert prompts("herdr agent prompt 'unterminated") == []
+    rule = "\x1b[0m\x1b[38;2;136;136;136m" + "─" * 20 + "\x1b[0m"
+    box = lambda line: "\n".join(["Done.", rule, line, rule, "  \x1b[0m\x1b[38;2;168;168;168mweb · ◑ 48%\x1b[0m"])
+    assert typed(box("❯ ")) == typed(box('❯ \x1b[0m\x1b[2mTry "fix lint errors"\x1b[0m')) == ""
+    assert typed(box("❯ half a sentence")) == "half a sentence" and typed(box("❯ /cle")) == "/cle"
+    assert typed(box("❯ two\n  lines")) == "two\n  lines"
+    assert typed(box("❯ yes \x1b[38;2;168;168;168mand a hint\x1b[0m")) == "yes"
+    assert typed(box("❯ \x1b[48;2;2;2;2mon a background\x1b[0m")) == "on a background"
+    assert typed(" \x1b[0m\x1b[38;2;177;185;249m❯ No, exit\x1b[0m\n   Yes, I trust this folder") == ""  # a menu, not the box
     text = 'The page says "sum of it", but it\'s (maybe) wrong; which one?\n\nEOF is not the end\n$x & `y`'
     for end, rest in (("'EOF'", ""), ('"EOF"', ""), ("EOF", " "), ("-'EOF'", "")):
         long = f'cd /x && herdr agent prompt a "$(cat <<{end}{rest}\n[from b, reply needed] {text}\nEOF\n)" && ls'
@@ -1628,8 +1696,11 @@ def selftest():
         subprocess.run(f"git init -q -b main {repo} && git -C {repo} -c user.name=t -c user.email=t commit -qm i --allow-empty",
                        shell=True, check=True)
         real_run = subprocess.run
-        subprocess.run = lambda args, **kw: (calls.append(args) or subprocess.CompletedProcess(args, said["code"], said["out"], "")
-                                             if args[0] == HERDR else real_run(args, **kw))
+        screen = {}  # what herdr agent read shows of each agent
+        subprocess.run = lambda args, **kw: (
+            subprocess.CompletedProcess(args, 0, screen.get(args[3], ""), "") if args[:3] == [HERDR, "agent", "read"]
+            else calls.append(args) or subprocess.CompletedProcess(args, said["code"], said["out"], "") if args[0] == HERDR
+            else real_run(args, **kw))
 
         def click_d(name):
             (x, y, *_), before = v.boxes[name], (len(calls), v.busy)
@@ -1691,6 +1762,13 @@ def selftest():
             v.busy.join()
             assert calls[1][-1] == " -v" and "waiting for your decision" in v.notice[0] and v.draft == "-v"  # not lost
             v.key("\x1b")
+            screen["t-b"] = "─────\n❯ half a sentence\n─────"  # the user is writing to it in its own pane
+            for k in "mhi\r":
+                v.key(k)
+            v.busy.join()
+            assert len(calls) == 2 and "started a message in its pane" in v.notice[0] and v.draft == "hi"
+            v.key("\x1b")
+            del screen["t-b"]
             # x stops it, if it is working
             said.update(out="", code=0)
             v.key("x")
@@ -1853,6 +1931,8 @@ def main(argv):
             return statusline(json.load(sys.stdin), *argv[1:3])
         except ValueError:
             return None
+    if argv[:1] == ["typing"] and len(argv) == 2:  # herdr-team and the schedule ask before they type into a pane
+        return print("typing" if typing(argv[1]) else "free")
     if argv[:1] == ["log"] and len(argv) == 2:
         try:
             return log_hook(argv[1], json.load(sys.stdin))

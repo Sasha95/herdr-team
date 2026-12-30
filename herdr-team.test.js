@@ -36,6 +36,9 @@ case "$1 $2" in
     [ -f '${home}/always' ] || rm -f '${home}/toast'
     echo '{"result":{"reason":"'$why'","shown":'$shown'}}' ;;
   "agent get") printf '{"result":{"agent":{"agent_status":"%s"}}}' "$(cat '${home}/status' 2>/dev/null || echo idle)" ;;
+  "agent read") # Claude Code's input box: what the user writes there is in HOME/typing-AGENT, else the dim hint
+    printf '\\033[38;2;136;136;136m────\\033[0m\\n❯ %s\\n\\033[38;2;136;136;136m────\\033[0m\\n' \
+      "$(cat '${home}/typing-'"$3" 2>/dev/null || printf '\\033[2mTry it\\033[0m')" ;;
 esac
 `,
     { mode: 0o755 },
@@ -103,9 +106,12 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   // every teammate may message and wait for each of the others; the lead (first line) may also list the teams
   assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), ...own("app", "web"), ...leads("app", "web")]);
   assert.deepStrictEqual(allow("app", "worker.settings.json"), [...may("web", "api"), ...own("app", "worker")]);
-  // the hooks that note a new session, keep the summary of a compacted one and clear a finished one
+  // the hooks that note a new session, keep the summary of a compacted one, clear a finished one, and keep messages out of
+  // what the user is writing
   const { hooks } = JSON.parse(read("app", "worker.settings.json"));
   assert.deepStrictEqual(hooks, {
+    PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", timeout: 330, command: `'${self}' --hook-send 'app' 'worker'` }] }],
+    UserPromptSubmit: [{ hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-prompt 'app' 'worker'` }] }],
     SessionStart: [{ matcher: "startup|clear", hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-start 'app' 'worker'` }] }],
     PreCompact: [{ hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-compact 'app' 'worker'` }] }],
     PostCompact: [{ hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-compact 'app' 'worker'` }] }],
@@ -314,6 +320,13 @@ test("the session is cleared only when the turn ended with a recorded task", () 
   assert.ok(!cleared("api", [...finished, { type: "attachment", attachment: { type: "queued_command", prompt: "late" } }, answer("Yes")]));
   assert.ok(!cleared("api", [...finished, bash("b", "ls"), result("b", "")]));
   assert.ok(!cleared("api", []));
+  // the user is writing to it: /clear would go into their text
+  fs.mkdirSync(path.join(home, ".claude", "hooks"), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, "agent-graph.py"), path.join(home, ".claude", "hooks", "agent-graph.py"));
+  fs.writeFileSync(path.join(home, "typing-w1:p2"), "half a sentence");
+  assert.ok(!cleared("api", finished));
+  fs.rmSync(path.join(home, "typing-w1:p2"));
+  assert.ok(cleared("api", finished));
 
   // the user asked to clear it: the lead too, and whatever still runs in the background
   const open = (name) => [...finished.slice(0, 3), bash("d", `${self} --done app ${name} --open "stopped at the tests"`), result("d", "Saved"), answer("Ok.")];
@@ -496,6 +509,47 @@ test("a job: an agent that can't take its step gets it after its turn; a stopped
   assert.strictEqual(turnEnds(), "");
   assert.throws(() => run("--stop-job", "app", "../1"), /usage/);
   assert.ok(fs.existsSync(state("app", "jobs", "2.json")));
+});
+
+test("nothing is typed into an agent's input box while the user is writing there", () => {
+  const { home, run, runIn, teamFile, state } = setup();
+  fs.mkdirSync(path.join(home, ".claude", "hooks"), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, "agent-graph.py"), path.join(home, ".claude", "hooks", "agent-graph.py"));
+  run(teamFile("app", app));
+  const writes = (who) => fs.writeFileSync(path.join(home, "typing-" + who), "half a sentence");
+  const prompts = () => fs.readFileSync(path.join(home, "calls"), "utf8").split("\n").filter((c) => c.startsWith("agent prompt"));
+  const send = (command) => runIn(JSON.stringify({ tool_input: { command } }), { HERDR_TEAM_TYPING_WAIT: "0" }, "--hook-send", "app", "web");
+
+  // an agent's message waits until the user has sent theirs; here it can't wait, so it is refused
+  assert.strictEqual(send('herdr agent prompt api "[from web] hi"'), ""); // the hint in an empty box is not the user's
+  writes("api");
+  const refused = JSON.parse(send("cd x && herdr agent prompt api \"$(cat <<'EOF'\n[from web] hi\nEOF\n)\"")).hookSpecificOutput;
+  assert.strictEqual(refused.permissionDecision, "deny");
+  assert.match(refused.permissionDecisionReason, /^Not sent: the user is writing to "api" in its pane/);
+  assert.strictEqual(send('herdr agent prompt worker "[from web] hi"'), "");
+  assert.strictEqual(send("git status"), "");
+
+  // a message of a job is kept, also when the agent's turn ends meanwhile, and comes with the user's message
+  assert.match(run("--job", "app", "web", "One", "api", "Do it"), /"api" can't take a message now/);
+  writes("w9:p1");
+  runIn("{}", { HERDR_ENV: "1", HERDR_PANE_ID: "w9:p1" }, "--hook-stop", "app", "api");
+  assert.deepStrictEqual(prompts().filter((c) => / (api|w9:p1) /.test(c)), []);
+  const came = runIn("{}", {}, "--hook-prompt", "app", "api");
+  assert.match(came, /^Messages that came while the user was writing this one\. They are not from the user/);
+  assert.match(came, /\n\[job 1, step 1 of \d\] One\n/);
+  assert.strictEqual(runIn("{}", {}, "--hook-prompt", "app", "api"), ""); // once
+  assert.ok(!fs.existsSync(state("app", "api.pending.jsonl")));
+
+  // nor is the user's own request to clear its context
+  assert.throws(() => run("--clear", "app", "api"), /you have started a message in its pane/);
+  assert.deepStrictEqual(prompts().filter((c) => c.includes("[herdr-team]")), []);
+
+  // the user's text is gone without being sent: what waited goes in by itself
+  run("--stop-job", "app", "1");
+  assert.ok(fs.existsSync(state("app", "api.pending.jsonl")));
+  for (const who of ["api", "w9:p1"]) fs.rmSync(path.join(home, "typing-" + who));
+  for (let i = 0; i < 50 && !/\[job 1\] The job is stopped/.test(prompts().join("\n")); i++) execFileSync("sleep", ["0.2"]);
+  assert.match(prompts().join("\n"), /^agent prompt (api|w9:p1) \[job 1\] The job is stopped/m);
 });
 
 test("a job goes on only after the check of the project passes; after three failures the lead is told", () => {

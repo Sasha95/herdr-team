@@ -13,10 +13,10 @@ lead's folder. One task per line, AGENT WHEN TASK, # starts a comment:
   worker  every 2h        Look for new errors in logs/worker.log
   web     commit api      Check that the frontend still calls the API the way it works now
 
-The file is read again on every step, so edits work at once. A task waits until its agent is free; however often it came
-due meanwhile, it is given once. "commit api": new commits, pulls and merges on any branch of api's project, whoever made
-them, once the agent api is not working any more. The process ends when the file is gone or no agent of the team has run for
-five minutes.
+The file is read again on every step, so edits work at once. A task waits until its agent is free and the user is not
+writing to it in its pane; however often it came due meanwhile, it is given once. "commit api": new commits, pulls and
+merges on any branch of api's project, whoever made them, once the agent api is not working any more. The process ends when
+the file is gone or no agent of the team has run for five minutes.
 """
 import fcntl
 import json
@@ -30,6 +30,7 @@ from datetime import datetime, timedelta
 BASE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 TEAMS = os.path.join(BASE, "herdr-team")
 HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
+GRAPH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-graph.py")
 STEP_S = float(os.environ.get("HERDR_TEAM_SCHEDULE_STEP") or 10)
 GONE_S = 300  # the team is closed: none of its agents has run for this long
 TRIES = 5  # a task that Herdr refuses to send this many times in a row waits for its next time
@@ -242,6 +243,16 @@ def give(agent, text):
     return None if done.returncode == 0 and "agent_blocked" not in out else out or "Herdr could not do it"
 
 
+def typing(agent):
+    """The user has started a message in the agent's input box: a task typed there now would be added to it. The team graph
+    next to this file can tell."""
+    try:
+        return subprocess.run([sys.executable, GRAPH, "typing", agent], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=30).stdout.strip() == "typing"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def log(text):
     try:
         print(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text, flush=True)
@@ -272,6 +283,8 @@ def step(team, tasks, state, free, busy, now):
         if not is_due:
             if upto > seen["last"]:  # there are commits, but not in this project
                 note(t, last=upto)
+            continue
+        if typing(t["agent"]):  # it waits as for a busy agent: not a failed try
             continue
         free.discard(t["agent"])
         # noted before it is sent: after a crash in between a task is lost, not given over and over
