@@ -26,6 +26,8 @@
 #        herdr-team --hook-start TEAM NAME       SessionStart: note the new session, show the latest finished work
 #        herdr-team --hook-compact TEAM NAME     PreCompact: what to put in the summary; PostCompact: write it to the journal
 #        herdr-team --hook-stop TEAM NAME        Stop: deliver what the agent could not take before; clear the session if the turn ended with --done, the lead's with --open
+#        herdr-team --hook-send TEAM NAME        PreToolUse (Bash): a message to an agent the user is writing to waits until the user has sent theirs
+#        herdr-team --hook-prompt TEAM NAME      UserPromptSubmit: what waited while the user was writing comes with their message
 # TEAM_FILE: one teammate per line, NAME PATH ROLE (# starts a comment), as many as you like, e.g.
 #   web     ~/app/web     Next.js frontend: pages, components, API calls
 #   api     ~/app/api     Node.js API: the HTTP API the frontend uses
@@ -127,11 +129,37 @@ open_problems() {
 still_open() {
   open_problems "$1" "$2" | jq -r --arg cmd "$self --solved $1 $2" '"Serious problem \(.id) of \"\(.agent)\" still waits for the user: \(.text | split("\n")[0])\nWhen it is over: \($cmd) \(.id) \"<how>\""'
 }
-# send TEAM NAME JOB TEXT: a message to an agent; what it can't take now is kept until its current turn ends. JOB is null outside a job
+# typing AGENT: the user has started a message in the agent's input box, so what is typed there now would be added to it.
+# Only the team graph can tell; an older one can't, and then nobody is typing, as before
+typing() {
+  grep -q '^def typed' "$graph" 2>/dev/null && [ "$(python3 "$graph" typing "$1" </dev/null 2>/dev/null)" = typing ]
+}
+# later TEAM NAME TARGET: in the background, what waits for the agent goes into its pane once the user is not writing there,
+# unless it has come with their message by then (--hook-prompt). One at a time per agent, half an hour at most; if Herdr
+# refuses it, it is left for the end of the agent's turn
+later() {
+  p=$root/$1/$2.pending.jsonl
+  kill -0 "$(cat "$p.later" 2>/dev/null)" 2>/dev/null && return
+  ( n=0
+    while [ "$n" -lt 1800 ] && [ -s "$p" ]; do
+      if ! typing "$3" && mv "$p" "$p.taken" 2>/dev/null; then
+        "$herdr" agent prompt "$3" "$(jq -rs 'map(.text) | join("\n\n---\n\n")' "$p.taken")" || cat "$p.taken" >> "$p"
+        rm -f "$p.taken"
+        exit 0
+      fi
+      sleep 2
+      n=$((n + 2))
+    done ) </dev/null >/dev/null 2>&1 &
+  echo $! > "$p.later"
+}
+# send TEAM NAME JOB TEXT: a message to an agent; what it can't take now, or what would be added to what the user is writing to
+# it, is kept until its current turn ends, the user sends their message or the user's text is gone. JOB is null outside a job
 send() {
-  "$herdr" agent prompt "$2" "$4" </dev/null >/dev/null 2>&1 && return
+  typing "$2" && writing=true || writing=false
+  $writing || { "$herdr" agent prompt "$2" "$4" </dev/null >/dev/null 2>&1 && return; }
   jq -cn --argjson job "$3" --arg text "$4" '{job: $job, text: $text}' >> "$root/$1/$2.pending.jsonl"
-  echo "\"$2\" can't take a message now (not running, or waiting for the user's decision): it gets it when its next turn ends."
+  ! $writing || later "$1" "$2" "$2"
+  echo "\"$2\" can't take a message now (not running, waiting for the user's decision, or the user is writing to it): it gets it when its current turn ends or with the user's message."
 }
 # change_job TEAM JOB FILTER [JQ ARGS]
 change_job() {
@@ -333,6 +361,7 @@ $4"
   idle | done)
     [ "$(jq -r '.cleared' "$root/$2/$3.session.json" 2>/dev/null)" != true ] || { echo "its context is clean already" >&2; exit 1; } ;;
   esac
+  ! typing "$3" || { echo "you have started a message in its pane: send it or clear it there first" >&2; exit 1; }
   out=$("$herdr" agent prompt "$3" "[herdr-team] The user is clearing your context. Don't start or continue any work: write down everything you will need to go on with an empty memory. Do it with the last command of this turn, even if nothing is open or rule 7 says to wait: $self --done $2 $3 --open \"<summary>\". Up to fifteen lines: $what_is_open. Then end your turn: the session is cleared right after it." </dev/null 2>&1) && exit 0
   case $out in
   *agent_blocked*) echo "it is waiting for your decision, answer it first" >&2 ;;
@@ -433,6 +462,35 @@ $4"
   fi
   exit 0
   ;;
+--hook-send)
+  # PreToolUse (Bash): a message of this agent to one the user is writing to waits until the user has sent theirs, or it would
+  # be added to their text. After a while the command is refused: the agent sends it again later
+  teammate "$2" "$3" || exit 0
+  limit=${HERDR_TEAM_TYPING_WAIT:-300} since=$(date +%s) # all its targets together, well within the hook's timeout
+  for t in $(jq -r '.tool_input.command // "" | scan("herdr[\"}]*\\s+agent\\s+prompt\\s+[\"'"'"']?([A-Za-z0-9_.:][A-Za-z0-9_.:-]*)") | .[0]' | sort -u); do
+    while typing "$t"; do
+      waited=$(($(date +%s) - since))
+      if [ "$waited" -ge "$limit" ]; then
+        jq -n --arg t "$t" --arg s "$waited" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+          permissionDecisionReason: "Not sent: the user is writing to \"\($t)\" in its pane (waited \($s) s), and your message would be added to their text. Send it again in a few minutes, the same way."}}'
+        exit 0
+      fi
+      sleep 2
+    done
+  done
+  exit 0
+  ;;
+--hook-prompt)
+  # UserPromptSubmit: what waited while the user was writing to the agent comes with their message
+  teammate "$2" "$3" || exit 0
+  pending=$root/$2/$3.pending.jsonl
+  [ -s "$pending" ] && mv "$pending" "$pending.$$" 2>/dev/null || exit 0
+  echo "Messages that came while the user was writing this one. They are not from the user: handle them too, by the team rules."
+  echo
+  jq -rs 'map(.text) | join("\n\n---\n\n")' "$pending.$$"
+  rm -f "$pending.$$"
+  exit 0
+  ;;
 --hook-stop)
   teammate "$2" "$3" || exit 0
   input=$(cat)
@@ -440,9 +498,12 @@ $4"
   state=$root/$2/$3.session.json
   [ -f "$state" ] && new=$(jq -c '.cleared = false' "$state") && printf '%s\n' "$new" > "$state"
   [ "$HERDR_ENV" = 1 ] && [ -n "$HERDR_PANE_ID" ] || exit 0
-  # messages of jobs that the agent could not take: they start its next turn, so nothing is cleared now
+  # messages of jobs that the agent could not take: they start its next turn, so nothing is cleared now. While the user is
+  # writing to it they come with the user's message (--hook-prompt)
   pending=$root/$2/$3.pending.jsonl
-  if [ -s "$pending" ] && mv "$pending" "$pending.$$" 2>/dev/null; then
+  if [ -s "$pending" ] && typing "$HERDR_PANE_ID"; then
+    later "$2" "$3" "$HERDR_PANE_ID"
+  elif [ -s "$pending" ] && mv "$pending" "$pending.$$" 2>/dev/null; then
     if "$herdr" agent prompt "$HERDR_PANE_ID" "$(jq -rs 'map(.text) | join("\n\n---\n\n")' "$pending.$$")" </dev/null >/dev/null 2>&1; then
       rm -f "$pending.$$"
       exit 0
@@ -475,7 +536,8 @@ $4"
   *) exit 0 ;;
   esac
   case $("$herdr" agent get "$HERDR_PANE_ID" 2>/dev/null | jq -r '.result.agent.agent_status // empty') in
-  idle | done) "$herdr" agent prompt "$HERDR_PANE_ID" /clear >/dev/null 2>&1 ;;
+  # not while the user is writing to it: /clear would go into their text; it goes on with this context then
+  idle | done) typing "$HERDR_PANE_ID" || "$herdr" agent prompt "$HERDR_PANE_ID" /clear >/dev/null 2>&1 ;;
   esac
   exit 0
   ;;
@@ -627,7 +689,9 @@ printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
           SessionStart: [{matcher: "startup|clear", hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-start \($team | @sh) \($me | @sh)"}]}],
           PreCompact: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-compact \($team | @sh) \($me | @sh)"}]}],
           PostCompact: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-compact \($team | @sh) \($me | @sh)"}]}],
-          Stop: [{hooks: [{type: "command", async: true, timeout: 60, command: "\($self | @sh) --hook-stop \($team | @sh) \($me | @sh)"}]}]}}
+          Stop: [{hooks: [{type: "command", async: true, timeout: 60, command: "\($self | @sh) --hook-stop \($team | @sh) \($me | @sh)"}]}],
+          PreToolUse: [{matcher: "Bash", hooks: [{type: "command", timeout: 330, command: "\($self | @sh) --hook-send \($team | @sh) \($me | @sh)"}]}],
+          UserPromptSubmit: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-prompt \($team | @sh) \($me | @sh)"}]}]}}
        + if $sl != "" then {statusLine: {type: "command", command: $sl}} else {} end' \
       > "$dir/$name.settings.json"
   if "$herdr" api snapshot </dev/null | jq -e --arg n "$name" 'any(.result.snapshot.agents[]; .name == $n)' >/dev/null; then
