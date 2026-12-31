@@ -131,7 +131,7 @@ Tests and a build can pass while the page is broken. So when a change can be see
 - **A test login** you give once, to the agent of the project: "the test login is …, the password is …". It keeps them in `test-login.local` in the project folder, adds that file to `.gitignore` and uses it from then on. The skill names only the file. The password is stored there as plain text and stays in the conversation where you typed it, so give only a test account, never a real one.
 - It checks only a local or test environment, never production. Trying a page needs a browser the agent can use, such as Playwright in the project or Claude in Chrome. Without one it says that the page was not checked live.
 
-This is a rule for the agent. The script does not enforce it, unlike the [check of a job step](#jobs-one-step-after-another).
+This is a rule for the agent. The script does not enforce it, unlike the [check of a project](#the-check-of-a-project).
 
 ### Jobs: one step after another
 

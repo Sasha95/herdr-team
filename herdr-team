@@ -868,7 +868,7 @@ Start a job with all its steps in order:
 
 If something goes wrong:
 
-- An agent is stuck (you are told when its check has failed three times) or did the wrong thing: help it. If the team can't get it going, it is a serious problem by your team rules.
+- An agent is stuck (you are told when its check has failed three times, when it has ended its turn without finishing its step, or when it has stopped on an error) or did the wrong thing: help it. If the team can't get it going, it is a serious problem by your team rules.
 - The plan itself is wrong: stop the job and start a new one: $self --stop-job $label <job>
 - Jobs and where they are: $self --jobs $label
 EOF
