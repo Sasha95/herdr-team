@@ -1,8 +1,8 @@
 #!/bin/sh
-# Agent Graph hook for Claude Code: PreToolUse (matcher Bash), SubagentStart, SubagentStop.
+# Agent Graph hook for Claude Code: PreToolUse (matchers Bash and SendMessage), SubagentStart, SubagentStop.
 # Inside a Herdr pane it sets pane metadata tokens for the Herdr Agents sidebar:
 #   $subagents  "◐ Explore ×2, Plan"  subagents running now
-#   $calls_out  "→ helper, research"  agents/panes this agent reached with the herdr CLI in the last hour
+#   $calls_out  "→ helper, research"  agents/panes this agent reached with the herdr CLI or SendMessage in the last hour
 #   $calls_in   "← lead"              agents that reached this one
 # It also logs messages between agents of herdr-teams for the team graph, agent-graph.py next to this file.
 # Rows that show them, in ~/.config/herdr/config.toml:
@@ -43,10 +43,18 @@ peers() {
 
 case $event in
 PreToolUse)
+  # Claude Code's own message tool: to a name, "name [ref]", or the address in a message that is being answered
+  to=$(printf '%s' "$input" | jq -r 'select(.tool_name == "SendMessage") | .tool_input.to // empty')
+  case $to in
+  uds:*) to=$(jq -r --arg s "${to#uds:}" 'def plain: sub("^/private/"; "/"); select(.messagingSocketPath? | type == "string" and plain == ($s | plain)) | .name // empty' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/sessions/*.json 2>/dev/null | head -n 1) ;;
+  *) to=${to% \[*\]} ;;
+  esac
+  [ -z "$to" ] || input=$(printf '%s' "$input" | jq -c --arg to "$to" '.tool_input.to = $to')
   # targets of herdr calls that reach another agent or pane, e.g. `herdr agent prompt helper "..."`
   targets=$(printf '%s' "$input" | jq -r '(.tool_input.command // "")
     | scan("(?:herdr|HERDR_BIN_PATH)[\"}]*\\s+(?:agent|pane)\\s+(?:prompt|send-keys|send-text|read|run)\\s+[\"'"'"']?([A-Za-z0-9_.:][A-Za-z0-9_.:-]*)")
     | .[0]')
+  targets=${to:-$targets}
   [ -n "$targets" ] || exit 0
   snap=$("$herdr" api snapshot 2>/dev/null) || exit 0
   # who TARGET: "pane_id<TAB>label" of the agent with that pane id or name; label is its name, else its workspace label

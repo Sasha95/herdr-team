@@ -17,7 +17,7 @@ The team graph, to the right of the lead, shows who waits for whom, inside the t
 ## Requirements
 
 - herdr 0.9.3 or newer
-- Claude Code
+- Claude Code 2.1.145 or newer, for [native messages](#native-messages-to-try-out) 2.1.224 or newer
 - jq
 - Python 3, for the team graph and the schedule
 - [Hunk](https://github.com/modem-dev/hunk), for the window with an agent's git diff: `brew install hunk`
@@ -31,7 +31,7 @@ The team graph, to the right of the lead, shows who waits for whom, inside the t
 
 The script:
 - copies the `agent-graph.sh` hook, the `agent-graph.py` team graph and the `team-schedule.py` [schedule](#schedule) to `~/.claude/hooks/`;
-- registers the hook in `~/.claude/settings.json` for the `PreToolUse` (Bash), `SubagentStart` and `SubagentStop` events, keeping a backup of the file;
+- registers the hook in `~/.claude/settings.json` for the `PreToolUse` (Bash and SendMessage), `SubagentStart` and `SubagentStop` events, keeping a backup of the file;
 - adds rows to the herdr sidebar (`~/.config/herdr/config.toml`) and reloads the config;
 - links the `diff-window` folder to herdr as a plugin: the window with an agent's git diff. Herdr runs it from this folder, so after moving the repository run the script again.
 
@@ -253,9 +253,29 @@ An agent that has ended its turn counts as free, even if it waits for another ag
 
 To start the next agent when another one finishes its part of a task, no schedule is needed: the agents hand work over themselves.
 
+### Native messages, to try out
+
+Claude Code can pass messages between its sessions by itself, with its `SendMessage` tool. The agents don't use it for each other unless you turn it on. To try it on two agents, add a line under each of them in the team file, run `herdr-team` with that file again and [restart](#files-and-restarting) the two:
+
+```
+web     ~/app/web     Next.js frontend: pages, components, API calls
+  messages: native
+api     ~/app/api     Node.js API: the HTTP API the frontend uses
+  messages: native
+worker  ~/app/worker  Background jobs: queues, scheduled tasks, emails
+```
+
+- Such a message does not go through the input box. It comes at once even while you are typing there, your text stays as it is, and the sender doesn't have to wait. If Claude Code is asking you something, the question stays open and the message comes after your answer.
+- An agent with this line writes that way to everybody. The others get these messages too and can answer them. If an agent can't be reached, the sender falls back on `herdr agent prompt`: for example, one that was started without `--name`, by an older herdr-team.
+- The graph, the reminders, the journal and the jobs work as before. What herdr-team sends itself (the steps of a job, scheduled tasks, reminders, `m` in the graph) still goes through herdr.
+- Claude Code tells the recipient that such a message is not from you. So in auto mode it may refuse something risky that another agent asks for, for example a push, while the same request sent through herdr counts as your own words. That is safer, but an agent can stop where it went on before: then tell it yourself.
+- Claude Code holds a message between an agent that skips all permission questions (`bypassPermissions`) and one that doesn't: it asks you in the recipient's pane and drops the message after five minutes without an answer.
+
+To go back, delete the lines, run `herdr-team` with the file and restart the two agents.
+
 ### Permissions
 
-Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, report serious problems, read the journal of its team and the sessions named in the journals. The lead may also write to the leads of other teams, list the teams (`herdr-team --teams`), and start and stop jobs. An agent that records a task runs the check of its project without confirmation: the command comes from your team file or from the project's `package.json`, never from another agent's message. The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
+Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, report serious problems, read the journal of its team and the sessions named in the journals. The lead may also write to the leads of other teams, list the teams (`herdr-team --teams`), and start and stop jobs. A permission rule for `SendMessage` can't name the recipient, so there a hook gives the permission, for messages to the same agents only. An agent that records a task runs the check of its project without confirmation: the command comes from your team file or from the project's `package.json`, never from another agent's message. The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
 
 > ⚠️ An agent carries out its teammates' messages without your confirmation. A harmful instruction that reaches one agent (for example, from a web page) can spread to the others.
 
@@ -266,7 +286,7 @@ The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the permissions a
 To restart an agent and keep its conversation, exit it (`/exit`) and run in the same pane:
 
 ```bash
-herdr agent start web --kind claude --pane "$HERDR_PANE_ID" -- --resume <id> \
+herdr agent start web --kind claude --pane "$HERDR_PANE_ID" -- --name web --resume <id> \
   --append-system-prompt-file ~/.local/state/herdr-team/app/web.md \
   --settings ~/.local/state/herdr-team/app/web.settings.json
 ```
@@ -277,7 +297,7 @@ Without `--settings` the permissions are lost and the session is no longer clear
 
 - An agent gets the team roster at startup. If you add a member, the new agent knows everyone, but the agents already running don't learn about it. To let them know, close them and run `herdr-team` again: the agents start with a clean context.
 - Agent names in herdr are shared by all teams: two `web` agents in different teams conflict.
-- The pause while you are typing, the arrows in the graph, the permissions and the clearing after a finished task all hang on the Bash tool. A plugin with its own tool for running commands, such as `ctx_execute` in [context-mode](https://github.com/mksglu/context-mode), goes around them, so the rules tell the agents to run `herdr` and `herdr-team` only with Bash. It is a rule, not a lock.
+- The pause while you are typing, the arrows in the graph, the permissions and the clearing after a finished task all hang on the Bash tool (for [native messages](#native-messages-to-try-out), on `SendMessage`). A plugin with its own tool for running commands, such as `ctx_execute` in [context-mode](https://github.com/mksglu/context-mode), goes around them, so the rules tell the agents to run `herdr` and `herdr-team` only with Bash. It is a rule, not a lock.
 - When a new team starts, the leads of teams already running get permission to write to its lead. In testing, a lead that was already running replied to the new team without a restart. The team list in their prompt goes stale; they get a fresh one from `herdr-team --teams`.
 - After an update of herdr-team, run `./install.sh`, then `herdr-team` again, and restart the graph and the agents (the schedule: move its file away, wait half a minute, put it back and run `herdr-team --schedule`): those already running keep their old rules, hooks and status line.
 - herdr-team looks at the agent's input box just before it types into it. A key you press in that same instant can still land in the middle of a message.
@@ -420,10 +440,10 @@ The `agent-graph.sh` hook writes three values to the herdr pane metadata, and th
 |---|---|
 | `⎇ main` · `◑ 52%` | the branch the team agent works in and how full its context is (from the status line, see [Team graph](#team-graph)) |
 | `◐ Explore ×2, Plan` | subagents currently running under the agent |
-| `→ api, worker` | whom the agent wrote to via herdr in the last hour |
+| `→ api, worker` | whom the agent wrote to in the last hour |
 | `← web` | who wrote to it |
 
-A link counts when an agent addresses another agent or its pane: `herdr agent prompt`, `herdr pane send-text`, `send-keys`, `read`, `run`. The values last an hour and are cleared when the herdr server restarts. The rows are visible in the expanded sidebar.
+A link counts when an agent addresses another agent or its pane: `herdr agent prompt`, `herdr pane send-text`, `send-keys`, `read`, `run`, or a [native message](#native-messages-to-try-out). The values last an hour and are cleared when the herdr server restarts. The rows are visible in the expanded sidebar.
 
 Hook limitations:
 - The arrow is set before the command runs, so a blocked send also produces it.

@@ -235,14 +235,19 @@ def prompts(command):
 
 
 def log_hook(sender, hook):
-    """Append the messages of one PreToolUse(Bash) call between agents of herdr-teams, to the log of each team
-    involved. Logs the attempt: delivery is not known yet."""
+    """Append the messages of one PreToolUse call (Bash, or SendMessage with the recipient's name in "to") between agents of
+    herdr-teams, to the log of each team involved. Logs the attempt: delivery is not known yet."""
     mine = team_of(sender)
     if not mine or not isinstance(hook, dict):
         return
-    command = (hook.get("tool_input") or {}).get("command") or ""
+    given = hook.get("tool_input") or {}
+    if hook.get("tool_name") == "SendMessage":
+        text = str(given.get("message") or "")  # none: it only wants to know when the other one is idle
+        found = [(given.get("to"), PREFIX.sub("", text).strip(), bool(ASK.match(text)))] if text.strip() else []
+    else:
+        found = prompts(given.get("command") or "")
     by_team = {}
-    for to, text, ask in prompts(command):
+    for to, text, ask in found:
         theirs = team_of(to)
         if to == sender or not theirs:
             continue

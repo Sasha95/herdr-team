@@ -43,7 +43,7 @@ exit 0
   return { home, install, read };
 }
 
-test("installs the hook, its three settings entries and the sidebar rows once, keeping what is there", () => {
+test("installs the hook, its settings entries and the sidebar rows once, keeping what is there", () => {
   const other = { matcher: "Edit", hooks: [{ type: "command", command: "other" }] };
   const { home, install, read } = setup({ model: "opus", hooks: { PreToolUse: [other] } }, "onboarding = false\n");
   install();
@@ -55,7 +55,7 @@ test("installs the hook, its three settings entries and the sidebar rows once, k
   const hook = [{ type: "command", command: `sh '${home}/.claude/hooks/agent-graph.sh'`, timeout: 5 }];
   assert.deepStrictEqual(JSON.parse(read(".claude", "settings.json")), {
     model: "opus",
-    hooks: { PreToolUse: [other, { matcher: "Bash", hooks: hook }], SubagentStart: [{ hooks: hook }], SubagentStop: [{ hooks: hook }] },
+    hooks: { PreToolUse: [other, { matcher: "Bash", hooks: hook }, { matcher: "SendMessage", hooks: hook }], SubagentStart: [{ hooks: hook }], SubagentStop: [{ hooks: hook }] },
   });
   assert.strictEqual(read(".config", "herdr", "config.toml"), "onboarding = false\n" + rows);
   assert.match(again, /hook already registered/);
@@ -63,6 +63,16 @@ test("installs the hook, its three settings entries and the sidebar rows once, k
   const link = `plugin link ${path.join(__dirname, "diff-window")}`;
   assert.deepStrictEqual(read("calls").trim().split("\n"), ["config check", "server reload-config", link, "server reload-config", link]);
   assert.match(again, /diff window: linked/);
+});
+
+test("an installation from before SendMessage gets just that entry", () => {
+  const hook = [{ type: "command", command: "sh '/old/.claude/hooks/agent-graph.sh'", timeout: 5 }];
+  const old = { PreToolUse: [{ matcher: "Bash", hooks: hook }], SubagentStart: [{ hooks: hook }], SubagentStop: [{ hooks: hook }] };
+  const { install, read } = setup({ hooks: old }, "");
+  install();
+  const { hooks } = JSON.parse(read(".claude", "settings.json"));
+  assert.deepStrictEqual({ ...hooks, PreToolUse: hooks.PreToolUse.slice(0, 1) }, old);
+  assert.deepStrictEqual(hooks.PreToolUse.map((e) => e.matcher), ["Bash", "SendMessage"]);
 });
 
 test("a config herdr rejects is put back as it was", () => {

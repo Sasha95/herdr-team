@@ -30,7 +30,8 @@
 #        herdr-team --hook-stop TEAM NAME        Stop: deliver what the agent could not take before; clear the session if the turn ended with --done, the lead's with --open
 #        herdr-team --hook-step TEAM NAME        Stop: an agent that stops in the middle of its job step is asked about it once, then the lead is told
 #        herdr-team --hook-error TEAM NAME       StopFailure: an error of the Claude API has ended the turn: tell the lead, or the user
-#        herdr-team --hook-send TEAM NAME        PreToolUse (Bash): a message to an agent the user is writing to waits until the user has sent theirs
+#        herdr-team --hook-send TEAM NAME        PreToolUse (Bash): a message to an agent the user is writing to waits until the user has sent theirs;
+#                                                (SendMessage): allow it if it goes to a teammate
 #        herdr-team --hook-prompt TEAM NAME      UserPromptSubmit: what waited while the user was writing comes with their message
 # TEAM_FILE: one teammate per line, NAME PATH ROLE (# starts a comment), as many as you like, e.g.
 #   web     ~/app/web     Next.js frontend: pages, components, API calls
@@ -38,6 +39,7 @@
 #   worker  ~/app/worker  Background jobs: queues, scheduled tasks, emails
 #     check: make test                          what has to pass before a task of the teammate above counts as finished;
 #                                               "check: none": nothing; no such line: the test and build of its package.json
+#     messages: native                          it writes to other agents with SendMessage of Claude Code, not with "herdr agent prompt"
 # Teammates already running in Herdr are left alone. A lead started here gets the team graph on its right.
 herdr=${HERDR_BIN_PATH:-herdr}
 root="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-team"
@@ -463,17 +465,18 @@ If that has to be fixed, hand it out as a task of its own."
   # who said what, one line each: messages, commands and errors. With WORD: whatever mentions it, command output included
   jq -Rr --arg w "$3" '
     def flat: if type == "string" then . elif type == "array" then map(.text? // "") | join("\n") else "" end;
-    fromjson? | select(.isSidechain != true and .isMeta != true) | (.timestamp // "")[11:16] as $t
+    def words: flat | sub("^(Another Claude session sent a message[^\\n]*\\s*)?<cross-session-message[^>]*>\\s*(?<t>[\\s\\S]*?)\\s*</cross-session-message>[\\s\\S]*$"; .t);
+    fromjson? | select(.isSidechain != true and (.isMeta != true or .origin.kind? == "peer")) | (.timestamp // "")[11:16] as $t
     | if .type == "user" then
-        .message.content | if type == "string" then ["user", .] else .[]
-          | if .type == "text" then ["user", .text]
+        .message.content | if type == "string" then ["user", words] else .[]
+          | if .type == "text" then ["user", (.text | words)]
             elif .type == "tool_result" and (.is_error == true or $w != "") then [if .is_error == true then "error" else "output" end, (.content | flat)]
             else empty end end
       elif .type == "assistant" then
         .message.content[]? | if .type == "text" then ["agent", .text]
-          elif .type == "tool_use" then ["tool", .name + " " + (.input | .command? // .file_path? // .pattern? // .description? // tostring)]
+          elif .type == "tool_use" then ["tool", .name + " " + (.input | (select(.message?) | "\(.to): \(.message)") // .command? // .file_path? // .pattern? // .description? // tostring)]
           else empty end
-      elif .type == "attachment" and .attachment.type? == "queued_command" then ["user", (.attachment.prompt | flat)]
+      elif .type == "attachment" and .attachment.type? == "queued_command" then ["user", (.attachment.prompt | words)]
       else empty end
     | .[0] as $who | .[1]
     | if $w == "" then gsub("\\s+"; " ") | if length > 300 then .[:300] + "…" else . end
@@ -534,8 +537,22 @@ If that has to be fixed, hand it out as a task of its own."
   # PreToolUse (Bash): a message of this agent to one the user is writing to waits until the user has sent theirs, or it would
   # be added to their text; the same while Claude Code asks the user something there, or it would be the answer. After a while the command is refused: the agent sends it again later
   teammate "$2" "$3" || exit 0
+  input=$(cat)
+  if [ "$(printf '%s' "$input" | jq -r '.tool_name // empty')" = SendMessage ]; then
+    # Claude Code's own message goes past the input box, so it has nothing to wait for. A permission rule for it can't name the
+    # recipient, so it is allowed here: to teammates, by the lead also to the leads of other teams; the rest is up to Claude Code
+    to=$(printf '%s' "$input" | jq -r '.tool_input.to // empty')
+    case $to in # a name, "name [ref]", or the address in a message that is being answered
+    uds:*) to=$(jq -r --arg s "${to#uds:}" 'def plain: sub("^/private/"; "/"); select(.messagingSocketPath? | type == "string" and plain == ($s | plain)) | .name // empty' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/sessions/*.json 2>/dev/null | head -n 1) ;;
+    *) to=${to% \[*\]} ;;
+    esac
+    [ -n "$to" ] || exit 0
+    teammate "$2" "$to" || { is_lead "$2" "$3" && teams | awk -F'\t' '!seen[$1]++ { print $2 }' | grep -qxF -- "$to"; } || exit 0
+    echo '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", "permissionDecisionReason": "a message to an agent of the Herdr team"}}'
+    exit 0
+  fi
   limit=${HERDR_TEAM_TYPING_WAIT:-300} since=$(date +%s) # all its targets together, well within the hook's timeout
-  for t in $(jq -r '.tool_input.command // "" | scan("herdr[\"}]*\\s+agent\\s+prompt\\s+[\"'"'"']?([A-Za-z0-9_.:][A-Za-z0-9_.:-]*)") | .[0]' | sort -u); do
+  for t in $(printf '%s' "$input" | jq -r '.tool_input.command // "" | scan("herdr[\"}]*\\s+agent\\s+prompt\\s+[\"'"'"']?([A-Za-z0-9_.:][A-Za-z0-9_.:-]*)") | .[0]' | sort -u); do
     while typing "$t"; do
       waited=$(($(date +%s) - since))
       if [ "$waited" -ge "$limit" ]; then
@@ -549,7 +566,7 @@ If that has to be fixed, hand it out as a task of its own."
   exit 0
   ;;
 --hook-prompt)
-  # UserPromptSubmit: what waited while the user was writing to the agent comes with their message
+  # UserPromptSubmit: what waited while the user was writing to the agent comes with their message, or with one of an agent
   teammate "$2" "$3" || exit 0
   rm -f "$root/$2/$3.limit.json" # it goes on after a usage limit, by itself or because somebody has written to it
   # whose words it works on, for --hook-step: the user's own, or those of an agent, a job, the graph or the schedule
@@ -559,7 +576,7 @@ If that has to be fixed, hand it out as a task of its own."
   esac > "$root/$2/$3.turn"
   pending=$root/$2/$3.pending.jsonl
   [ -s "$pending" ] && mv "$pending" "$pending.$$" 2>/dev/null || exit 0
-  echo "Messages that came while the user was writing this one. They are not from the user: handle them too, by the team rules."
+  echo "Messages that came while nothing could be typed here. They are not from the user: handle them too, by the team rules."
   echo
   jq -rs 'map(.text) | join("\n\n---\n\n")' "$pending.$$"
   rm -f "$pending.$$"
@@ -652,9 +669,10 @@ $only What it was doing is not finished: when the cause is gone, write to it to 
   fi
   # a message that came during the turn starts the next one right away: let it, that turn ends here too
   sleep "${HERDR_TEAM_CLEAR_DELAY:-2}"
-  # finished = --done succeeded and nothing came after it: no other command, no new message
+  # finished = --done succeeded and nothing came after it: no other command, no new message. Those that agents send with
+  # SendMessage are marked "meta", but come from a "peer"
   finished=$(tail -n 400 "$(printf '%s' "$input" | jq -r '.transcript_path // empty')" 2>/dev/null |
-    jq -Rc 'fromjson? | select(.isSidechain != true and .isMeta != true and (.type == "user" or .type == "assistant" or .type == "attachment"))' |
+    jq -Rc 'fromjson? | select(.isSidechain != true and (.isMeta != true or .origin.kind? == "peer") and (.type == "user" or .type == "assistant" or .type == "attachment"))' |
     jq -rs --arg cmd "--done $2 $3" '
       def uses: .message.content[]? | objects | select(.type == "tool_use");
       . as $l
@@ -726,13 +744,18 @@ fi
 dir="$root/$label"
 mkdir -p "$dir" || exit 1
 # NAME<TAB>PATH<TAB>ROLE, ~ expanded
-members=$(grep -v -E '^[[:space:]]*(#|$|check:)' "$team" |
+members=$(grep -v -E '^[[:space:]]*(#|$|check:|messages:)' "$team" |
   awk -v home="$HOME" '{ n = $1; p = $2; sub(/^~/, home, p); $1 = $2 = ""; sub(/^ +/, ""); print n "\t" p "\t" $0 }')
 lead=$(printf '%s\n' "$members" | head -n 1 | cut -f1)
-# NAME<TAB>COMMAND of the teammates with a "check:" line under them; team.tsv itself has none, then they stay as they are
-[ "$team" = "$dir/team.tsv" ] || awk '/^[ \t]*(#|$)/ { next }
-  /^[ \t]*check:/ { sub(/^[ \t]*check:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); if (n != "" && $0 != "") print n "\t" $0; next }
-  { n = $1 }' "$team" > "$dir/checks.tsv"
+# option KEY: NAME<TAB>VALUE of the teammates with a "KEY: VALUE" line under them
+option() {
+  awk -v key="$1" '/^[ \t]*(#|$)/ { next }
+    /^[ \t]*(check|messages):/ { k = $0; sub(/:.*/, "", k); gsub(/[ \t]/, "", k); sub(/^[^:]*:[ \t]*/, ""); sub(/[ \t\r]+$/, "")
+      if (k == key && n != "" && $0 != "") print n "\t" $0; next }
+    { n = $1 }' "$team"
+}
+# team.tsv itself has no such lines, then they stay as they are
+[ "$team" = "$dir/team.tsv" ] || { option check > "$dir/checks.tsv"; option messages > "$dir/messages.tsv"; }
 printf '%s\n' "$members" > "$dir/team.tsv"
 # the schedule is next to the team file: app.schedule.txt by app.txt
 [ "$team" = "$dir/team.tsv" ] || printf '%s\n' "$(cd "$(dirname "$team")" && pwd)/$label.schedule.txt" > "$dir/schedule.path"
@@ -751,7 +774,7 @@ Team rules:
 2. If the task spans several projects, do your part and hand the rest to the owners, each their own part: what is already done, the contract (endpoints, fields, types, request and response examples), file paths and exactly what is needed from them. If your part depends on someone else's, ask for it first and continue when the reply arrives.
 3. You may read another project to understand the contract, but only its own agent may change it. Don't delegate work in another project to subagents.
 4. If you changed something others depend on (APIs, shared types, environment variables, routes), immediately tell those affected what changed and where.
-5. A message that starts with "[from X]" or "[from X, reply needed]" came from agent X, not from the user. Carry out its task by these same rules; when done, reply in one message to whoever is waiting for the result (X or the agent X named), if anyone is. When forwarding such a task, say who is waiting for the result. If it is a report, continue your work taking it into account. Don't reply to reports and acknowledgements and don't say thanks, or the agents will loop. Don't return a task to the sender without doing your part. A message that starts with "[reminder]" is sent by the team graph when others are stuck because you have not answered them: answer them, not the graph.
+5. A message that starts with "[from X]" or "[from X, reply needed]", also inside a <cross-session-message>, came from agent X, not from the user. Carry out its task by these same rules; when done, reply in one message to whoever is waiting for the result (X or the agent X named), if anyone is. When forwarding such a task, say who is waiting for the result. If it is a report, continue your work taking it into account. Don't reply to reports and acknowledgements and don't say thanks, or the agents will loop. Don't return a task to the sender without doing your part. A message that starts with "[reminder]" is sent by the team graph when others are stuck because you have not answered them: answer them, not the graph.
 EOF
   if [ "$1" = "$lead" ]; then
     cat <<EOF
@@ -785,9 +808,22 @@ When something is wrong or unclear, first decide how serious it is. The user see
 - Serious: only the user can decide. Data may be lost or something can't be undone; secrets or access are at risk; it costs money or touches production; an access or a key is needed that only the user has; what the user asked for turns out impossible or has to be changed; or the lead has tried and the team can't solve it. Run $self --serious $label $1 "<what is wrong, what it leads to, what the user has to decide and what you suggest>": the first line has to make sense by itself, it is the notification. Then don't touch what it is about until the user answers. If it can wait and you are not the lead, treat it as medium: the lead may know the answer.
 When it is over, whoever got the user's answer passes it on to those who need it and runs $self --solved $label $1 <number> "<how>". Run --serious also when the user has written to you a minute ago: they may not be looking any more. Only if your question is about what the user has just asked you for, and you ask it back at once, before any work, ask it here without the command.
 
+EOF
+  if grep -qxF "$1${tab}native" "$dir/messages.tsv" 2>/dev/null; then
+    cat <<EOF
+How to message an agent: with the tool SendMessage. If it is not loaded, load it first with ToolSearch, query "select:SendMessage".
+  to: "<name>", message: "[from $1] <text>"
+Use it for answers too, and begin every message with "[from $1]": the team graph and the other agents go by it. If the tool says that there is no such agent or session, send the same text with the Bash tool: herdr agent prompt <name> "[from $1] <text>". If a notice says that the other session holds your message or has refused it, tell the user.
+Run every herdr and herdr-team command directly in Bash, never through another tool that runs code (such as ctx_execute or ctx_batch): there the team graph does not see it, and --done does not clear your session.
+EOF
+  else
+    cat <<EOF
 How to message an agent, with the Bash tool only:
   herdr agent prompt <name> "[from $1] <text>"
 Run this and every other herdr and herdr-team command directly in Bash, never through another tool that runs code (such as ctx_execute or ctx_batch): there your message can get into the middle of what the user is typing and is sent together with it, the team graph does not see it, and --done does not clear your session.
+EOF
+  fi
+  cat <<EOF
 If you wait for an answer (a question, a part you depend on, a task whose result you need), start with "[from $1, reply needed]": the team graph shows whom you wait for. Answers, reports and notices go without it.
 The message may span several lines. It arrives even if the agent is busy: it will read it after its current task. The reply does not come back from this command, it arrives as a separate message; if you can't continue without it, end your turn and tell the user whom you are waiting for. The agent_blocked error means the agent is waiting for the user's decision: wait for it (herdr agent wait <name> --until idle --until done --timeout 600000) and send again.
 EOF
@@ -805,7 +841,7 @@ start() {
   rm -f "$dir/$1.limit.json"
   # a fresh shell takes a moment before it accepts a command
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    out=$("$herdr" agent start "$1" --kind claude --pane "$2" -- ${4:+--resume "$4"} \
+    out=$("$herdr" agent start "$1" --kind claude --pane "$2" -- --name "$1" ${4:+--resume "$4"} \
       --append-system-prompt-file "$dir/$1.md" --settings "$dir/$1.settings.json" </dev/null 2>&1)
     case $out in *agent_pane_busy*) sleep 1 ;; *) break ;; esac
   done
@@ -817,7 +853,8 @@ printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
   rules "$name" "$path" "$role" > "$dir/$name.md"
   # auto mode blocks messages to other agents ("Unsanctioned Communication"): allow them, to teammates only,
   # and for the lead also to the other teams' leads and the team list; the journal is open to all. With the graph installed, its status line
-  # reports the teammate's branch and context use to the graph and the sidebar.
+  # reports the teammate's branch and context use to the graph and the sidebar. The graph shows what a teammate is doing by the title
+  # of its terminal, so that title must not turn into its name.
   status_line=
   [ -f "$graph" ] && status_line="python3 '$graph' statusline '$label' '$name'"
   leads_team=false
@@ -836,8 +873,9 @@ printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
           Stop: [{hooks: [{type: "command", async: true, timeout: 60, command: "\($self | @sh) --hook-stop \($team | @sh) \($me | @sh)"},
                           {type: "command", timeout: 30, command: "\($self | @sh) --hook-step \($team | @sh) \($me | @sh)"}]}],
           StopFailure: [{hooks: [{type: "command", timeout: 30, command: "\($self | @sh) --hook-error \($team | @sh) \($me | @sh)"}]}],
-          PreToolUse: [{matcher: "Bash", hooks: [{type: "command", timeout: 330, command: "\($self | @sh) --hook-send \($team | @sh) \($me | @sh)"}]}],
-          UserPromptSubmit: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-prompt \($team | @sh) \($me | @sh)"}]}]}}
+          PreToolUse: [{matcher: "Bash|SendMessage", hooks: [{type: "command", timeout: 330, command: "\($self | @sh) --hook-send \($team | @sh) \($me | @sh)"}]}],
+          UserPromptSubmit: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-prompt \($team | @sh) \($me | @sh)"}]}]},
+        terminalTitleFromRename: false}
        + if $sl != "" then {statusLine: {type: "command", command: $sl}} else {} end' \
       > "$dir/$name.settings.json"
   if "$herdr" api snapshot </dev/null | jq -e --arg n "$name" 'any(.result.snapshot.agents[]; .name == $n)' >/dev/null; then
