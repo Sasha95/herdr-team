@@ -108,6 +108,8 @@ Agents write to each other with `herdr agent prompt <name> "[from web] …"`. Th
 
 While you are typing in an agent's pane, nothing is typed into it. A message from another agent waits until you have sent yours: the sender's command pauses for up to five minutes, then it is refused and the sender sends it again later. A job message, or one the agent could not take, comes with your message instead, or by itself once you have deleted your text. Scheduled tasks and reminders wait too, and the `/clear` after a finished task is skipped: the agent keeps its context. herdr-team reads the input box through the team graph, so this needs the graph installed by `./install.sh`.
 
+The same goes for an open question of Claude Code (a choice, a permission, a plan to approve): a message typed there would answer it instead of you. herdr usually reports such an agent as blocked, but not always, so herdr-team looks at the screen too. Messages wait until you have answered.
+
 An example with three agents. Agent `web` was given the task "Let users export their data to CSV":
 1. `web` added an Export button and handed out the rest. It asked `worker` for a job that builds the CSV file and said that `api` was waiting for the result. It asked `api` for a `POST /exports` endpoint that starts the job.
 2. `worker` added the job and wrote to `api`.
@@ -328,6 +330,7 @@ In this example, `api` has finished its task and its session is cleared, `web` w
 | `needs input` | yellow, blinking | waits for your decision, also about a serious problem |
 | `waiting` | blue | ended its turn and waits for another agent: below is for whom and since when |
 | `stuck` | red, blinking | waits for over a minute, and nobody it depends on is working: they wait for each other, or the answer was forgotten; the graph [reminds](#reminders) the one it depends on |
+| `usage limit` | orange | Claude's usage limit has cut its turn short: below is when the limit resets, see [Usage limits](#usage-limits) |
 | `cleared` | teal, ✓ | recorded its task and its session is cleared: below is the first line of the summary |
 | `done` | teal, ✓ | ended its turn, you haven't looked at it yet |
 | `free` | gray, ○ | waits for nobody, you can give it a task (`idle` in herdr) |
@@ -355,9 +358,17 @@ When an agent is `stuck`, the graph writes to the one it depends on, so you don'
 - It is sent when that agent has been quiet for a minute, and again every 10 minutes, three times at most per question. After that the graph only keeps blinking, and it is up to you.
 - An agent is not reminded if you stopped it (`x` or `Esc`) or cleared its context with work still open: it waits for you. Nor if more than an hour has passed since the question and since the agent last worked, so a team started the next day is not woken by yesterday's questions.
 - Nobody is reminded while the graph is closed, and agents of another team never are: the graph can't tell what they are doing. An agent that is not running isn't either.
-- The reminder waits while you are typing in the agent's pane.
+- The reminder waits while you are typing in the agent's pane or have a question to answer there.
 
 To turn reminders off, set `HERDR_TEAM_REMIND=0` before starting the graph. The sent ones are in `~/.local/state/herdr-agent-graph/reminders-<team>.jsonl`.
+
+### Usage limits
+
+With a Claude subscription, the top line of the graph shows how much of the limits is used: `5h 62%   7d 41%`, from 90% also until when. The numbers come from the agents' status lines, so they appear after the first answer of an agent.
+
+An agent whose turn was cut short by the limit is shown as `usage limit`. Claude Code itself waits and [goes on after the reset](https://code.claude.com/docs/en/interactive-mode#wait-for-a-usage-limit-to-reset), herdr-team does nothing for that. Until then those who wait for the agent are not `stuck`, nobody is reminded, and scheduled tasks for it wait.
+
+Claude Code does not go on by itself if the reset is more than 24 hours away, if you have turned that off, or after three times in a row; if the computer slept for more than about half an hour, press `Enter` in the agent's pane. Five minutes after the reset the graph treats an agent that has not gone on like any other that ended its turn, so a teammate's open question is reminded of again.
 
 ### Git diff of an agent
 

@@ -244,12 +244,22 @@ def give(agent, text):
 
 
 def typing(agent):
-    """The user has started a message in the agent's input box: a task typed there now would be added to it. The team graph
-    next to this file can tell."""
+    """The user has started a message in the agent's input box, so a task typed there now would be added to it, or Claude Code
+    asks the user something, and it would be the answer. The team graph next to this file can tell."""
     try:
         return subprocess.run([sys.executable, GRAPH, "typing", agent], capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, timeout=30).stdout.strip() == "typing"
+                              stdin=subprocess.DEVNULL, timeout=30).stdout.strip() in ("typing", "question")
     except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def limited(team, agent, now):
+    """A usage limit has ended the agent's turn, and it is not over yet (written by agent-graph.py, limit_hook): a task given
+    now would only hit it again."""
+    try:
+        with open(os.path.join(TEAMS, team, f"{agent}.limit.json"), encoding="utf-8") as f:
+            return now < json.load(f)["until"] + 300
+    except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
@@ -284,7 +294,7 @@ def step(team, tasks, state, free, busy, now):
             if upto > seen["last"]:  # there are commits, but not in this project
                 note(t, last=upto)
             continue
-        if typing(t["agent"]):  # it waits as for a busy agent: not a failed try
+        if limited(team, t["agent"], now) or typing(t["agent"]):  # it waits as for a busy agent: not a failed try
             continue
         free.discard(t["agent"])
         # noted before it is sent: after a crash in between a task is lost, not given over and over

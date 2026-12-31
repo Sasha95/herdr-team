@@ -36,7 +36,8 @@ case "$1 $2" in
     [ -f '${home}/always' ] || rm -f '${home}/toast'
     echo '{"result":{"reason":"'$why'","shown":'$shown'}}' ;;
   "agent get") printf '{"result":{"agent":{"agent_status":"%s"}}}' "$(cat '${home}/status' 2>/dev/null || echo idle)" ;;
-  "agent read") # Claude Code's input box: what the user writes there is in HOME/typing-AGENT, else the dim hint
+  "agent read") # Claude Code's input box: what the user writes there is in HOME/typing-AGENT, else the dim hint; or its question
+    if [ -f '${home}/asking-'"$3" ]; then printf ' Do you want to proceed?\\n ❯ 1. Yes\\n   2. No\\n\\n Esc to cancel · Tab to amend\\n'; exit; fi
     printf '\\033[38;2;136;136;136m────\\033[0m\\n❯ %s\\n\\033[38;2;136;136;136m────\\033[0m\\n' \
       "$(cat '${home}/typing-'"$3" 2>/dev/null || printf '\\033[2mTry it\\033[0m')" ;;
 esac
@@ -550,6 +551,45 @@ test("nothing is typed into an agent's input box while the user is writing there
   for (const who of ["api", "w9:p1"]) fs.rmSync(path.join(home, "typing-" + who));
   for (let i = 0; i < 50 && !/\[job 1\] The job is stopped/.test(prompts().join("\n")); i++) execFileSync("sleep", ["0.2"]);
   assert.match(prompts().join("\n"), /^agent prompt (api|w9:p1) \[job 1\] The job is stopped/m);
+});
+
+test("nothing is typed into a question that Claude Code asks the user, also when Herdr calls the agent idle", () => {
+  const { home, run, runIn, teamFile, state } = setup();
+  fs.mkdirSync(path.join(home, ".claude", "hooks"), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, "agent-graph.py"), path.join(home, ".claude", "hooks", "agent-graph.py"));
+  run(teamFile("app", app));
+  const prompts = () => fs.readFileSync(path.join(home, "calls"), "utf8").split("\n").filter((c) => c.startsWith("agent prompt"));
+  fs.writeFileSync(path.join(home, "asking-api"), "");
+  const refused = JSON.parse(runIn(JSON.stringify({ tool_input: { command: 'herdr agent prompt api "[from web] hi"' } }),
+    { HERDR_TEAM_TYPING_WAIT: "0" }, "--hook-send", "app", "web")).hookSpecificOutput;
+  assert.strictEqual(refused.permissionDecision, "deny");
+  assert.match(refused.permissionDecisionReason, /^Not sent: "api" is waiting for the user's decision/);
+  assert.throws(() => run("--clear", "app", "api"), /it is waiting for your decision/);
+  assert.match(run("--job", "app", "web", "One", "api", "Do it"), /"api" can't take a message now/);
+  assert.deepStrictEqual(prompts(), []);
+  // answered: what waited goes in by itself
+  fs.rmSync(path.join(home, "asking-api"));
+  for (let i = 0; i < 50 && !prompts().length; i++) execFileSync("sleep", ["0.2"]);
+  assert.match(prompts().join("\n"), /^agent prompt api \[job 1, step 1 of \d\] One/);
+  assert.ok(!fs.existsSync(state("app", "api.pending.jsonl")));
+});
+
+test("a usage limit that ends a turn is noted until the agent's next prompt", () => {
+  const { home, run, runIn, teamFile, state, read } = setup();
+  run(teamFile("app", app));
+  assert.strictEqual(JSON.parse(read("app", "web.settings.json")).hooks.StopFailure, undefined); // no graph, nobody to tell
+  fs.mkdirSync(path.join(home, ".claude", "hooks"), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, "agent-graph.py"), path.join(home, ".claude", "hooks", "agent-graph.py"));
+  run(teamFile("app", app));
+  const [{ matcher, hooks }] = JSON.parse(read("app", "web.settings.json")).hooks.StopFailure;
+  assert.strictEqual(matcher, "rate_limit");
+  execFileSync("sh", ["-c", hooks[0].command], {
+    env: { ...process.env, HOME: home, XDG_STATE_HOME: path.join(home, "state") },
+    input: JSON.stringify({ error: "rate_limit", last_assistant_message: "You've hit your session limit · resets 3:45pm (UTC)" }),
+  });
+  assert.strictEqual(JSON.parse(read("app", "web.limit.json")).text, "resets 3:45pm");
+  runIn("{}", {}, "--hook-prompt", "app", "web");
+  assert.ok(!fs.existsSync(state("app", "web.limit.json")));
 });
 
 test("a job goes on only after the check of the project passes; after three failures the lead is told", () => {

@@ -8,7 +8,9 @@
   agent-graph.py log SENDER          hook side: Claude Code PreToolUse JSON on stdin -> team message log
   agent-graph.py statusline [TEAM NAME]  Claude Code statusLine of a teammate: branch and context use -> state file,
                                      sidebar tokens $branch and $ctx, and the status line itself
-  agent-graph.py typing AGENT       "typing" if the user has started a message in the agent's input box, else "free"
+  agent-graph.py typing AGENT        what would go wrong if something was typed into its pane now: "typing", the user has
+                                     started a message there; "question", Claude Code asks the user something; else "free"
+  agent-graph.py limited TEAM NAME   Claude Code StopFailure (rate_limit) hook of a teammate -> <team>/<agent>.limit.json
   agent-graph.py selftest
 
 A team is ~/.local/state/herdr-team/<team>/ (written by herdr-team): <agent>.md per teammate, team.tsv in team order,
@@ -50,6 +52,7 @@ STUCK_S, LONG_S = 60, 900  # a wait turns red: after a minute if nobody is worki
 CTX_WARN = 75  # percent: the context is worth clearing before Claude Code compacts it itself, at 83% of a 200k window
 REMIND_EVERY, REMIND_MAX = 600, 3  # the agent others are stuck on: how often it is reminded, how many times per question
 REMIND_TTL = 3600  # an hour after the question and the agent's last work it is too late: say, the team was started again
+LIMIT_TTL = 5 * 3600  # a usage limit whose end is not known: no longer than the shorter window
 GUEST_TTL = 3600  # another team leaves the graph after an hour without messages; its messages stay in the feed
 TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 TEXT, SUB, DIM, FAINT, WHITE = (205, 214, 244), (166, 173, 200), (127, 132, 156), (69, 71, 90), (245, 245, 250)
@@ -64,6 +67,7 @@ STATUS = {  # icon (None = spinner), label, colour
     "waiting": ("◷", "waiting", (137, 180, 250)),
     "stuck": ("⚠", "stuck", (243, 139, 168)),
     "cleared": ("✓", "cleared", (148, 226, 213)),
+    "limit": ("◷", "usage limit", (250, 179, 135)),  # Claude's usage limit has cut its turn short
     "unknown": ("?", "unknown", (127, 132, 156)),
     "offline": ("×", "not running", (88, 91, 112)),
 }
@@ -121,6 +125,70 @@ def session_state(name):
         return state if isinstance(state, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def limits_path():
+    return os.path.join(LOGS, "limits.json")
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            found = json.load(f)
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path, data):
+    """In one step: several agents write the same file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def note_limits(found, now):
+    """Keep how much of the subscription's limits is used, from the statusLine of any agent: they share one account. The one of
+    an agent that has been quiet may be older than what is kept: within ten minutes the higher number of a window wins."""
+    old, new = read_json(limits_path()), {}
+    for key in ("five_hour", "seven_day"):
+        window, kept = (found or {}).get(key) or {}, old.get(key)
+        pct, resets = window.get("used_percentage"), window.get("resets_at")
+        if not isinstance(pct, (int, float)) or not isinstance(resets, (int, float)):
+            continue
+        if kept and now - kept["ts"] < 600 and (kept["resets"] > resets + 60  # this one is about the window before
+                                                or abs(kept["resets"] - resets) <= 60 and kept["pct"] >= pct):
+            continue
+        new[key] = {"pct": pct, "resets": resets, "ts": round(now, 3)}
+    if new:
+        write_json(limits_path(), {**old, **new})
+
+
+def limits_now(now):
+    """{"five_hour" | "seven_day": {"pct", "resets", "ts"}}: the windows that are not over yet."""
+    return {k: w for k, w in read_json(limits_path()).items() if w["resets"] > now}
+
+
+def limit_hook(team, name, hook, now):
+    """StopFailure: the usage limit has ended the agent's turn. Its next prompt removes the note: Claude Code's own one, when it
+    goes on by itself after the reset, or anybody else's. The end is that of the window that is used up."""
+    if name not in members(team) or not isinstance(hook, dict) or hook.get("error") != "rate_limit":
+        return
+    over = [w["resets"] for w in limits_now(now).values() if w["pct"] >= 95]
+    said = re.search(r"\bresets? [^\n·(]+", str(hook.get("last_assistant_message") or ""))
+    if not over and not said:
+        return  # too many requests at the moment, not the subscription's limit
+    write_json(os.path.join(TEAMS, team, f"{name}.limit.json"),
+               {"ts": round(now, 3), "until": max(over, default=round(now) + LIMIT_TTL), "text": said[0].strip()[:60] if said else ""})
+
+
+def limit_of(team, name, now):
+    """The note of limit_hook while it holds, else {}. Some minutes after the reset Claude Code should have gone on; if it has
+    not (the computer slept, or it was told not to), the agent is one that has ended its turn, like any other."""
+    note = read_json(os.path.join(TEAMS, team or "", f"{name}.limit.json"))
+    return note if note and now < note["until"] + 300 else {}
 
 
 OPS = {";", "&", "&&", "|", "||", "(", ")", ";;", "|&"}
@@ -355,20 +423,41 @@ def shade(codes, dim, grey):
     return dim, grey
 
 
-def typing(agent):
-    """Has the user started a message in the agent's input box? What is typed there now would be added to it."""
+CHOICE = re.compile(r"^[\s│]*❯\s*\d+\.\s")
+HINT = re.compile(r"(?:^|·)[\s│]*(?:esc to cancel|tab to amend|enter to (?:select|confirm)\b[^·]*)\s*(?:·|$)", re.I)
+
+
+def asking(screen):
+    """Does Claude Code show a question instead of its input box: a choice, a permission, a plan? The Enter after a message
+    would answer it. Herdr mostly knows ("blocked"), but it can call such an agent idle."""
+    lines = [SGR.sub("", line).rstrip() for line in screen.split("\n")]
+    rule = lambda i: lines[i].strip().startswith("─")
+    box = next((i for i in range(len(lines) - 1, 0, -1) if lines[i].startswith("❯") and rule(i - 1)), None)
+    if box is not None:  # the input box, unless it is the last choice of a question, which has a rule above it too
+        end = next((i for i in range(box + 1, len(lines)) if rule(i)), len(lines))
+        return any(HINT.search(line) for line in lines[box + 1:end])
+    return any(CHOICE.match(line) or HINT.search(line) for line in [line for line in lines if line.strip()][-15:])
+
+
+def taken(agent):
+    """Why nothing may be typed into the agent's pane now: "typing", the user has started a message in its input box and it
+    would be added to that; "question", it would answer what Claude Code asks the user. None if it may."""
     try:
         done = subprocess.run([HERDR, "agent", "read", agent, "--source", "visible", "--format", "ansi"],
                               capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
     except (OSError, subprocess.SubprocessError):
-        return False
-    return done.returncode == 0 and bool(typed(done.stdout))
+        return None
+    if done.returncode != 0:
+        return None
+    return "question" if asking(done.stdout) else "typing" if typed(done.stdout) else None
 
 
 def tell(*command):
     """herdr agent prompt | send-keys …: returns what went wrong, None if it is done."""
-    if command[0] == "prompt" and typing(command[1]):
-        return "you have started a message in its pane: send it or clear it there first"
+    why = taken(command[1]) if command[0] == "prompt" else None
+    if why:
+        return ("it is waiting for your decision, answer it first" if why == "question" else
+                "you have started a message in its pane: send it or clear it there first")
     try:
         done = subprocess.run([HERDR, "agent", *command], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError) as e:
@@ -422,6 +511,7 @@ def statusline(data, team="", name=""):
                                 "--token", f"ctx={ctx}"], capture_output=True, timeout=3)
             except (OSError, subprocess.SubprocessError):
                 pass
+    note_limits(data.get("rate_limits"), time.time())
     model_id = (data.get("model") or {}).get("id") or ""
     if model_id and size and windows().get(model_id) != size:
         os.makedirs(LOGS, exist_ok=True)
@@ -559,7 +649,7 @@ class Agents(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.by_name, self.status, self.slow, self.sessions = {}, {}, {}, {}
-        self.changes, self.overlaps = {}, {}
+        self.changes, self.overlaps, self.limits, self.usage = {}, {}, {}, {}
 
     def run(self):
         tick = 0
@@ -571,6 +661,8 @@ class Agents(threading.Thread):
                 pass
             self.status = {n: self.read_status(n, a, tick % 4 == 0) for n, a in self.by_name.items()}
             self.sessions = {n: session_state(n) for n in self.by_name}
+            self.limits = {n: limit_of(team_of(n), n, time.time()) for n in self.by_name}
+            self.usage = limits_now(time.time())
             if tick % 4 == 0:
                 found = {n: changes((self.status.get(n) or {}).get("cwd") or a.get("foreground_cwd") or a.get("cwd"))
                          for n, a in self.by_name.items() if team_of(n)}
@@ -906,7 +998,9 @@ class View:
         def herdr(n):
             a = self.agents.by_name.get(n)
             st = (a.get("agent_status") or "unknown") if a else "offline"
-            return "blocked" if st in ("idle", "done") and n in asks else st
+            if st in ("idle", "done") and n in asks:
+                return "blocked"
+            return "limit" if st in ("idle", "done", "unknown") and self.agents.limits.get(n) else st
         asks = {e["from"] for e in self.problems.open()}  # has told the user about a serious problem: waits for the decision
         st = herdr(name)
         if st not in ("idle", "done"):
@@ -920,7 +1014,7 @@ class View:
                 seen.add(n)
                 if herdr(n) == "offline":
                     continue
-                if herdr(n) in ("working", "blocked", "unknown") or n not in self.names:  # another team: can't tell
+                if herdr(n) in ("working", "blocked", "limit", "unknown") or n not in self.names:  # another team: can't tell
                     return "waiting"
                 todo += [b for b, _ in waits.get(n, [])]
             return "stuck" if now - max(ts for _, ts in waits[name]) > STUCK_S else "waiting"
@@ -993,7 +1087,7 @@ class View:
                 "user. Don't reply to this reminder itself."])
 
     def send_reminder(self, name, asked, text, now):
-        if typing(name):  # it would be added to what the user is writing to it: the next check tries again
+        if taken(name):  # the user is writing to it or has a question to answer there: the next check tries again
             return
         path = reminders_path(self.team)
         os.makedirs(LOGS, exist_ok=True)
@@ -1148,6 +1242,7 @@ class View:
         hour = sum(1 for e in self.feed.events if now - e["ts"] < 3600)
         info = f"{hour} in the last hour  {datetime.fromtimestamp(now):%H:%M:%S}"
         cv.put(w - len(info) - 1, 0, info, DIM)
+        self.draw_usage(cv, len(self.team) + 13, w - len(info) - 3, now)
         if now < self.notice[1]:
             cv.put(3, 1, cut(self.notice[0], w - 4), STATUS["blocked"][2])
         elif self.problems.open():  # stays until it is solved; a click opens it
@@ -1155,6 +1250,21 @@ class View:
             text = f"⚠ {first['from']}: {clean(first['text'])}"
             more = f" (+{len(more)})" if more else ""
             cv.put(3, 1, cut(text, w - 4 - len(more)) + more, STATUS["stuck"][2], True)
+
+    def draw_usage(self, cv, x, end, now):
+        """How much of the subscription's limits is used; from 90% also when the window is over."""
+        for key, name in (("five_hour", "5h"), ("seven_day", "7d")):
+            w = self.agents.usage.get(key)
+            if not w or w["resets"] <= now:
+                continue
+            col = SUB if w["pct"] < 75 else (250, 179, 135) if w["pct"] < 90 else (243, 139, 168)
+            text = f"{name} {math.floor(w['pct'])}%"
+            if w["pct"] >= 90:
+                text += f" until {datetime.fromtimestamp(w['resets']):{'%H:%M' if w['resets'] - now < 86400 else '%d.%m %H:%M'}}"
+            if x + len(text) > end:
+                return
+            cv.put(x, 0, text, col)
+            x += len(text) + 3
 
     def draw_node(self, cv, name, box, now, st, waits):
         x, y, bw, bh = box
@@ -1185,6 +1295,8 @@ class View:
             since = " · " + ago(now - waits[0][1])
             whom = ", ".join(b for b, _ in waits)
             title, tcol = cut(("waits for " if inner >= len(whom + since) + 10 else "→ ") + whom, inner - len(since)) + since, scol
+        elif st == "limit":
+            title, tcol = clean(self.agents.limits[name].get("text") or "") or title, scol
         elif st == "cleared":  # what it did last: the whole summary is in the feed below
             last = next((e for e in reversed(self.journal.events) if e["from"] == name), None)
             title = clean(str(last["text"]).strip().splitlines()[0]) if last and str(last["text"]).strip() else "new session"
@@ -1507,6 +1619,12 @@ def selftest():
     assert typed(box("❯ yes \x1b[38;2;168;168;168mand a hint\x1b[0m")) == "yes"
     assert typed(box("❯ \x1b[48;2;2;2;2mon a background\x1b[0m")) == "on a background"
     assert typed(" \x1b[0m\x1b[38;2;177;185;249m❯ No, exit\x1b[0m\n   Yes, I trust this folder") == ""  # a menu, not the box
+    # a question of Claude Code instead of the box: nothing may be typed there
+    menu = " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\n"
+    last = "\n".join(["  3. Something else", "─" * 20, "❯ 4. Chat about this", "", "Enter to select · ↑/↓ to navigate · Esc to cancel", "─" * 20])
+    wait = "\n".join(["─" * 20, "❯ ", "─" * 20, "Usage limit reached · limit resets 3:45pm", "Continuing automatically at 3:45pm · esc to cancel"])
+    assert asking(menu) and asking(last) and asking("Ready to submit?\n\n❯ 1. Submit answers\n  2. Cancel\n")
+    assert not any(asking(s) for s in (wait, "", box("❯ "), box("❯ 1. my own list\n  2. two"), menu + box("❯ "), "1. a list\n2. of the agent"))
     text = 'The page says "sum of it", but it\'s (maybe) wrong; which one?\n\nEOF is not the end\n$x & `y`'
     for end, rest in (("'EOF'", ""), ('"EOF"', ""), ("EOF", " "), ("-'EOF'", "")):
         long = f'cd /x && herdr agent prompt a "$(cat <<{end}{rest}\n[from b, reply needed] {text}\nEOF\n)" && ls'
@@ -1920,6 +2038,31 @@ def selftest():
         assert window_of("claude-opus-5-5") == 1000000 and window_of("claude-haiku-5-5") is None
         v.agents.status["t-a"] = {"branch": "main", "ctx": 27, "estimate": True, "tokens": 266000}
         assert v.render(80, 40, time.time())
+        # usage limits: one account, so any agent's statusLine counts; an older number does not come back at once
+        now = time.time()
+        use = lambda pct, resets: {"five_hour": {"used_percentage": pct, "resets_at": resets}}
+        for pct, resets, at, kept in ((40, now + 900, now, 40), (30, now + 900, now + 1, 40), (99, now - 9000, now + 2, 40),
+                                      (41.5, now + 900, now + 3, 41.5), (30, now + 900, now + 700, 30), (2, now + 18900, now + 701, 2)):
+            note_limits(use(pct, resets), at)
+            assert limits_now(now)["five_hour"]["pct"] == kept, (pct, limits_now(now))
+        note_limits(None, now)
+        # the limit ends a turn: shown as such, nobody is stuck, and it is over some minutes after the reset
+        failed = {"error": "rate_limit", "last_assistant_message": "You've hit your session limit · resets 3:45pm (Europe/Chisinau)"}
+        limit_hook("t", "t-a", {"error": "server_error"}, now)
+        limit_hook("t", "t-a", {"error": "rate_limit", "last_assistant_message": "API Error: Request rejected (429)"}, now)
+        assert limit_of("t", "t-a", now) == {}
+        note_limits(use(100, now + 19800), now + 800)
+        limit_hook("t", "t-a", failed, now)
+        assert limit_of("t", "t-a", now)["text"] == "resets 3:45pm" and limit_of("t", "t-a", now + 20000)
+        assert limit_of("t", "t-a", now + 20200) == {}
+        v.agents.by_name = {n: {"name": n, "agent_status": "idle"} for n in v.names}
+        v.agents.limits, v.agents.usage = {"t-a": limit_of("t", "t-a", now)}, limits_now(now)
+        old = now - 3000
+        assert [v.state(n, {"t-lead": [("t-a", old)]}, now) for n in ("t-a", "t-lead")] == ["limit", "waiting"]
+        shown = re.sub(r"\x1b\[[^A-Za-z]*[A-Za-z]", "", v.render(100, 40, now))
+        assert "usage limit" in shown and "resets 3:45pm" in shown and "5h 100% until" in shown, shown
+        v.agents.limits = {}
+        assert v.state("t-lead", {"t-lead": [("t-a", old)]}, now) == "stuck"
     print("ok")
 
 
@@ -1932,7 +2075,12 @@ def main(argv):
         except ValueError:
             return None
     if argv[:1] == ["typing"] and len(argv) == 2:  # herdr-team and the schedule ask before they type into a pane
-        return print("typing" if typing(argv[1]) else "free")
+        return print(taken(argv[1]) or "free")
+    if argv[:1] == ["limited"] and len(argv) == 3:
+        try:
+            return limit_hook(argv[1], argv[2], json.load(sys.stdin), time.time())
+        except ValueError:
+            return None
     if argv[:1] == ["log"] and len(argv) == 2:
         try:
             return log_hook(argv[1], json.load(sys.stdin))
