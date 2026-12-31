@@ -146,7 +146,7 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   const worker = read("app", "worker.md");
   assert.ok(!worker.includes("herdr-team:job"));
   // everyone checks live, and a test password stays out of git
-  for (const rules of [web, worker]) assert.match(rules, /skills\/live-check\/SKILL\.md[^]*git check-ignore test-login\.local/);
+  for (const rules of [web, worker]) assert.match(rules, /skills\/live-check\/SKILL\.md[^]*without a sign-in needs neither[^]*git check-ignore test-login\.local[^]*Only if the user asks for it, the sign-in service/);
   // only the lead asks the user about a new task before the work starts
   assert.ok(/\n11\. Before you do or hand out a new task from the user.*always tell them in a line or two how you understood it/.test(web) && !worker.includes("\n11. "));
   assert.ok(worker.includes(`${self} --done app worker "<summary>". End your turn after it: the session is cleared`));

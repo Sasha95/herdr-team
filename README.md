@@ -125,7 +125,9 @@ Each agent changes only its own project.
 Tests and a build can pass while the page is broken. So when a change can be seen in the running project, the agent starts the project and tries it the way you would, before it says that the task is done. The result says what it tried and what it could not try.
 
 - **How to start and sign in** is in a skill of the project, `.claude/skills/live-check/SKILL.md`. The agent writes it the first time and tells you, so you can look it over. **What to try** is not in it: the agent works that out from each task.
+- **A project without a sign-in** needs nothing of the next two points, and the agent does not ask about them.
 - **A test login** you give once, to the agent of the project: "the test login is …, the password is …". It keeps them in `test-login.local` in the project folder, adds that file to `.gitignore` and uses it from then on. The skill names only the file. The password is stored there as plain text and stays in the conversation where you typed it, so give only a test account, never a real one.
+- **A sign-in service in a container**, if you want it: tell the agent of the project once, "for the live check run Keycloak in a container". It sets up the container and a file with made-up test users and roles, and writes in the skill how to use them. From then on it starts the container for every check and removes it afterwards. Any service with a Docker image will do. Docker has to be running.
 - It checks only a local or test environment, never production. Trying a page needs a browser the agent can use, such as Playwright in the project or Claude in Chrome. Without one it says that the page was not checked live.
 
 This is a rule for the agent. The script does not enforce it, unlike the [check of a job step](#jobs-one-step-after-another).
