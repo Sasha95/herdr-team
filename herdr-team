@@ -685,10 +685,9 @@ fi
 
 # start NAME PANE PATH SESSION: Claude Code in the pane, going on with SESSION if there is one
 start() {
-  skills=
-  [ "$1" = "$lead" ] && skills=$dir/lead-skills
   # a fresh shell takes a moment before it accepts a command
   for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$1" = "$lead" ] && skills=$dir/lead-skills || skills=
     out=$("$herdr" agent start "$1" --kind claude --pane "$2" -- ${4:+--resume "$4"} \
       --append-system-prompt-file "$dir/$1.md" --settings "$dir/$1.settings.json" ${skills:+--plugin-dir "$skills"} </dev/null 2>&1)
     case $out in *agent_pane_busy*) sleep 1 ;; *) break ;; esac
