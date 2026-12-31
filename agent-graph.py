@@ -10,7 +10,9 @@
                                      sidebar tokens $branch and $ctx, and the status line itself
   agent-graph.py typing AGENT        what would go wrong if something was typed into its pane now: "typing", the user has
                                      started a message there; "question", Claude Code asks the user something; else "free"
-  agent-graph.py limited TEAM NAME   Claude Code StopFailure (rate_limit) hook of a teammate -> <team>/<agent>.limit.json
+  agent-graph.py waits TEAM NAME     the agents whose answer it waits for, one per line
+  agent-graph.py limited TEAM NAME   Claude Code StopFailure JSON of a teammate on stdin -> <team>/<agent>.limit.json, if it is
+                                     the usage limit that has ended its turn
   agent-graph.py selftest
 
 A team is ~/.local/state/herdr-team/<team>/ (written by herdr-team): <agent>.md per teammate, team.tsv in team order,
@@ -383,23 +385,29 @@ SGR = re.compile(r"\x1b\[([0-9;]*)m")
 
 def typed(screen):
     """What the user has typed in Claude Code's input box, from the pane with its colours (herdr agent read --format ansi).
-    The box is the line that starts with ❯ right under a rule; dim or grey text in it is a hint, not the user's."""
+    The box is the line that starts with ❯ right under a rule; dim or grey text in it is a hint, not the user's, and so is
+    the letter right before it that the cursor stands on (inverse)."""
     lines = [line.rstrip("\r") for line in screen.split("\n")]
     plain = [SGR.sub("", line) for line in lines]
     rule = lambda i: plain[i].strip().startswith("─")
     box = next((i for i in range(len(lines) - 1, 0, -1) if plain[i].startswith("❯") and rule(i - 1)), None)
     if box is None:
         return ""
-    text, dim, grey = [], False, False
+    text, dim, grey, cursor = [], False, False, False
     for i in range(box, len(lines)):
         if i > box and rule(i):
             break
         for n, part in enumerate(SGR.split(lines[i])):  # text, codes, text, codes, …
             if n % 2:
                 dim, grey = shade(part, dim, grey)
-            elif not (dim or grey):
-                text.append(part)
-        text.append("\n")
+                cursor = part.split(";")[-1] == "7" or cursor and part not in ("", "0", "27")
+            elif part and (dim or grey):
+                if text and text[-1][1]:
+                    text.pop()
+            elif part:
+                text.append((part, cursor))
+        text.append(("\n", False))
+    text = [part for part, _ in text]
     return "".join(text).replace("❯", "", 1).strip()
 
 
@@ -610,6 +618,33 @@ class Feed:
             new.append(e)
         del self.events[:-500]
         return new
+
+
+def unanswered(messages, tasks, session):
+    """{agent: [(whom, since), ...]}: who has asked whom ("[from X, reply needed]") and got no answer yet. A question
+    in return is not an answer. Finishing the task or starting a new session ends the wait of the agent itself, but
+    not when the user has cleared it with the work still open. session(name): its session_state."""
+    asked, finished, found = {}, {}, {}
+    for e in messages:
+        if e.get("ask"):
+            asked[(e["from"], e["to"])] = e["ts"]
+        else:
+            asked.pop((e["to"], e["from"]), None)
+    for e in tasks:
+        if not e.get("open"):
+            finished[e["from"]] = e["ts"]
+    for (a, b), ts in asked.items():
+        if ts > max(session(a).get("ts") or 0, finished.get(a, 0)):
+            found.setdefault(a, []).append((b, ts))
+    return {a: sorted(w, key=lambda x: x[1]) for a, w in found.items()}
+
+
+def waits_for(team, name):
+    """Whom the agent has asked and got no answer from: herdr-team wants to know when it stops in the middle of a job step."""
+    messages, tasks = Feed(log_path(team)), Feed(os.path.join(TEAMS, team, "journal.jsonl"))
+    messages.poll()
+    tasks.poll()
+    return [whom for whom, _ in unanswered(messages.events, tasks.events, session_state).get(name, [])]
 
 
 class Problems:
@@ -976,22 +1011,7 @@ class View:
         return sorted(self.feed.events + self.journal.events + self.reminders.events, key=lambda e: e["ts"])
 
     def waits(self):
-        """{agent: [(whom, since), ...]}: who has asked whom ("[from X, reply needed]") and got no answer yet. A question
-        in return is not an answer. Finishing the task or starting a new session ends the wait of the agent itself, but
-        not when the user has cleared it with the work still open."""
-        asked, finished, found = {}, {}, {}
-        for e in self.feed.events:
-            if e.get("ask"):
-                asked[(e["from"], e["to"])] = e["ts"]
-            else:
-                asked.pop((e["to"], e["from"]), None)
-        for e in self.journal.events:
-            if not e.get("open"):
-                finished[e["from"]] = e["ts"]
-        for (a, b), ts in asked.items():
-            if ts > max((self.agents.sessions.get(a) or {}).get("ts") or 0, finished.get(a, 0)):
-                found.setdefault(a, []).append((b, ts))
-        return {a: sorted(w, key=lambda x: x[1]) for a, w in found.items()}
+        return unanswered(self.feed.events, self.journal.events, lambda name: self.agents.sessions.get(name) or {})
 
     def state(self, name, waits, now):
         """Key of STATUS: what Herdr says, and for an agent that ended its turn also why it is quiet."""
@@ -1614,6 +1634,8 @@ def selftest():
     rule = "\x1b[0m\x1b[38;2;136;136;136m" + "─" * 20 + "\x1b[0m"
     box = lambda line: "\n".join(["Done.", rule, line, rule, "  \x1b[0m\x1b[38;2;168;168;168mweb · ◑ 48%\x1b[0m"])
     assert typed(box("❯ ")) == typed(box('❯ \x1b[0m\x1b[2mTry "fix lint errors"\x1b[0m')) == ""
+    assert typed(box("❯\xa0\x1b[0m\x1b[7mS\x1b[0m\x1b[2mend a message to try again\x1b[0m")) == ""  # after an API error
+    assert typed(box("❯ \x1b[7mS\x1b[0mend it")) == "Send it" and typed(box("❯ go\x1b[7m \x1b[0m")) == "go"
     assert typed(box("❯ half a sentence")) == "half a sentence" and typed(box("❯ /cle")) == "/cle"
     assert typed(box("❯ two\n  lines")) == "two\n  lines"
     assert typed(box("❯ yes \x1b[38;2;168;168;168mand a hint\x1b[0m")) == "yes"
@@ -2076,6 +2098,8 @@ def main(argv):
             return None
     if argv[:1] == ["typing"] and len(argv) == 2:  # herdr-team and the schedule ask before they type into a pane
         return print(taken(argv[1]) or "free")
+    if argv[:1] == ["waits"] and len(argv) == 3:
+        return print(*waits_for(argv[1], argv[2]), sep="\n")
     if argv[:1] == ["limited"] and len(argv) == 3:
         try:
             return limit_hook(argv[1], argv[2], json.load(sys.stdin), time.time())
