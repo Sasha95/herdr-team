@@ -72,8 +72,8 @@ const lines = (out) => out.trim().split("\n").sort();
 const app = "# name path role\nweb  ~/web   Next.js frontend: pages,  components\n\napi  ~/api   Node.js API\nworker ~/worker Background jobs\n";
 const may = (...names) => names.flatMap((n) => [`Bash(herdr agent prompt ${n}:*)`, `Bash(herdr agent wait ${n}:*)`]);
 const own = (team, name) => [`Bash(${self} --done ${team} ${name}:*)`, `Bash(${self} --journal ${team}:*)`, `Bash(${self} --session:*)`,
-  `Bash(${self} --serious ${team} ${name}:*)`, `Bash(${self} --solved ${team} ${name}:*)`, `Bash(${self} --problems ${team})`];
-const leads = (team, name) => [`Bash(${self} --teams)`, `Bash(${self} --job ${team} ${name}:*)`, `Bash(${self} --jobs ${team})`, `Bash(${self} --stop-job ${team}:*)`];
+  `Bash(${self} --serious ${team} ${name}:*)`, `Bash(${self} --solved ${team} ${name}:*)`, `Bash(${self} --problems ${team})`, "Skill(live-check)"];
+const leads = (team, name) => [`Bash(${self} --teams)`, `Bash(${self} --job ${team} ${name}:*)`, `Bash(${self} --jobs ${team})`, `Bash(${self} --stop-job ${team}:*)`, "Skill(herdr-team:job)"];
 
 test("starts missing teammates with team rules, leaves running ones alone, opens the graph by the lead", () => {
   const { home, run, teamFile, state, read, allow } = setup();
@@ -83,12 +83,13 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
 
   const rules = state("app");
   const start = (name, pane) =>
-    `agent start ${name} --kind claude --pane ${pane} -- --append-system-prompt-file ${rules}/${name}.md --settings ${rules}/${name}.settings.json`;
+    `agent start ${name} --kind claude --pane ${pane} -- --name ${name} --append-system-prompt-file ${rules}/${name}.md --settings ${rules}/${name}.settings.json`;
   assert.deepStrictEqual(out, ["api: already running", `web: agent_started (w1:p1, ${home}/web)`, `worker: agent_started (w1:p2, ${home}/worker)`]);
   // the agents start at the same time, so only the order of the other calls is fixed
   const calls = fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n");
   const starts = calls.filter((c) => c.startsWith("agent start"));
-  assert.deepStrictEqual([...new Set(starts)].sort(), [start("web", "w1:p1"), start("worker", "w1:p2")]);
+  // only the lead gets the lead's skills
+  assert.deepStrictEqual([...new Set(starts)].sort(), [`${start("web", "w1:p1")} --plugin-dir ${rules}/lead-skills`, start("worker", "w1:p2")]);
   assert.ok(starts.length > 2); // one found its shell busy and was repeated
   assert.deepStrictEqual(calls.filter((c) => !c.startsWith("agent start")), [
     "api snapshot",
@@ -107,21 +108,25 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   // every teammate may message and wait for each of the others; the lead (first line) may also list the teams
   assert.deepStrictEqual(allow("app", "web.settings.json"), [...may("api", "worker"), ...own("app", "web"), ...leads("app", "web")]);
   assert.deepStrictEqual(allow("app", "worker.settings.json"), [...may("web", "api"), ...own("app", "worker")]);
-  // the hooks that note a new session, keep the summary of a compacted one, clear a finished one, and keep messages out of
-  // what the user is writing
+  // the hooks that note a new session, keep the summary of a compacted one, clear a finished one, notice an agent that has left
+  // its job step or stopped on an error, and keep messages out of what the user is writing
   const { hooks } = JSON.parse(read("app", "worker.settings.json"));
   assert.deepStrictEqual(hooks, {
-    PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", timeout: 330, command: `'${self}' --hook-send 'app' 'worker'` }] }],
+    PreToolUse: [{ matcher: "Bash|SendMessage", hooks: [{ type: "command", timeout: 330, command: `'${self}' --hook-send 'app' 'worker'` }] }],
     UserPromptSubmit: [{ hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-prompt 'app' 'worker'` }] }],
     SessionStart: [{ matcher: "startup|clear", hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-start 'app' 'worker'` }] }],
     PreCompact: [{ hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-compact 'app' 'worker'` }] }],
     PostCompact: [{ hooks: [{ type: "command", timeout: 10, command: `'${self}' --hook-compact 'app' 'worker'` }] }],
-    Stop: [{ hooks: [{ type: "command", async: true, timeout: 60, command: `'${self}' --hook-stop 'app' 'worker'` }] }],
+    Stop: [{ hooks: [{ type: "command", async: true, timeout: 60, command: `'${self}' --hook-stop 'app' 'worker'` },
+      { type: "command", timeout: 30, command: `'${self}' --hook-step 'app' 'worker'` }] }],
+    StopFailure: [{ hooks: [{ type: "command", timeout: 30, command: `'${self}' --hook-error 'app' 'worker'` }] }],
   });
   // the graph's status line reports branch and context use of every teammate
   for (const name of ["worker", "web"]) {
     const command = `python3 '${home}/.claude/hooks/agent-graph.py' statusline 'app' '${name}'`;
     assert.deepStrictEqual(JSON.parse(read("app", name + ".settings.json")).statusLine, { type: "command", command });
+    // its terminal still says what it is doing, the graph shows that: not the name it was started with
+    assert.strictEqual(JSON.parse(read("app", name + ".settings.json")).terminalTitleFromRename, false);
   }
   assert.strictEqual(read("app", "team.tsv"), `web\t${home}/web\tNext.js frontend: pages, components\napi\t${home}/api\tNode.js API\nworker\t${home}/worker\tBackground jobs\n`);
   const web = read("app", "web.md");
@@ -133,10 +138,22 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   for (const name of ["web", "worker"]) assert.match(read("app", name + ".md"), /with the Bash tool only:\n  herdr agent prompt [^]*never through another tool that runs code \(such as ctx_execute/);
   assert.ok(web.includes("\n6. You are the lead of team \"app\": only you talk to other Herdr teams."));
   assert.ok(web.includes(`\nOther Herdr teams (fresh list: ${self} --teams):\nnone yet\n`));
-  assert.ok(web.includes(`${self} --done app web "<summary>". Your own session is not cleared after it.`));
+  assert.match(web, new RegExp(`with a timeout of 600000: ${self} --done app web "<summary>"\\. It first runs the check of your project[^\n]* Your own session is not cleared after it\\.`));
   assert.ok(web.includes("\n9. The user reports bugs and inaccuracies to you."));
+  // the rule says when to start a job, the skill says how
+  assert.ok(web.includes("\n10. When a task needs several agents one after another") && web.includes("use the skill herdr-team:job"));
+  assert.ok(!web.includes("--job app web"));
+  assert.strictEqual(JSON.parse(read("app", "lead-skills/.claude-plugin/plugin.json")).name, "herdr-team");
+  const skill = read("app", "lead-skills/skills/job/SKILL.md");
+  assert.match(skill, /^---\nname: job\ndescription: .+\n---\n/);
+  assert.ok(skill.includes(`${self} --job app web "<what the user asked for>" <name> "<task>"`) && skill.includes(`${self} --stop-job app <job>`));
   const worker = read("app", "worker.md");
-  assert.ok(worker.includes(`${self} --done app worker "<summary>". End your turn after it: the session is cleared`));
+  assert.ok(!worker.includes("herdr-team:job"));
+  // everyone checks live, and a test password stays out of git
+  for (const rules of [web, worker]) assert.match(rules, /skills\/live-check\/SKILL\.md[^]*without a sign-in needs no login[^]*git check-ignore test-login\.local/);
+  // only the lead asks the user about a new task before the work starts
+  assert.ok(/\n11\. Before you do or hand out a new task from the user.*always tell them in a line or two how you understood it/.test(web) && !worker.includes("\n11. "));
+  assert.match(worker, new RegExp(`${self} --done app worker "<summary>"\\. [^\n]* End your turn after it: the session is cleared`));
   assert.ok(worker.includes(`${self} --session <session id> [word]`) && !worker.includes("\n9. "));
   assert.ok(worker.includes(`- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n`));
   assert.ok(worker.includes("\n6. Don't send a task or question for another Herdr team to its members: pass it to your lead \"web\""));
@@ -204,6 +221,9 @@ const said = (text, more = {}) => ({ type: "user", timestamp: "2026-12-25T10:00:
 const answer = (text) => ({ type: "assistant", timestamp: "2026-12-25T10:01:00Z", message: { content: [{ type: "text", text }] } });
 const bash = (id, command) => ({ type: "assistant", timestamp: "2026-12-25T10:02:00Z", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command } }] } });
 const result = (id, content, is_error = false) => ({ type: "user", timestamp: "2026-12-25T10:03:00Z", message: { content: [{ type: "tool_result", tool_use_id: id, content, is_error }] } });
+// a message that an agent has sent with Claude Code's SendMessage, as it is kept when it starts a turn
+const peer = (text) => said(`Another Claude session sent a message:\n<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="web" from-mode="prompting">\n${text}\n</cross-session-message>\n\nThis came from another Claude session.`,
+  { isMeta: true, origin: { kind: "peer", name: "web" } });
 const jsonl = (file, lines) => fs.writeFileSync(file, lines.map((l) => JSON.stringify(l) + "\n").join(""));
 
 test("the user clears an agent's context: it writes down what is open and starts from that", () => {
@@ -276,16 +296,17 @@ test("an old session is read in short or by a word, and only if a journal knows 
   const projects = path.join(home, ".claude", "projects", "p");
   fs.mkdirSync(projects, { recursive: true });
   const talk = [
-    said("[from web] make exports"), said("caveat", { isMeta: true }), said("inner", { isSidechain: true }),
+    said('\n\n<pasted_content id="ef1f">\n[from web] make exports\n</pasted_content id="ef1f">'), said("caveat", { isMeta: true }), said("inner", { isSidechain: true }),
     answer("A queue\nfits better. " + "x".repeat(400)), bash("t1", "npm test"), result("t1", "14 passed, queue ok"),
-    bash("t2", "npm run lint"), result("t2", [{ type: "text", text: "no such script" }], true),
+    bash("t2", "npm run lint"), result("t2", [{ type: "text", text: "no such script" }], true), peer("[from web] and\nimports"),
+    { type: "assistant", timestamp: "2026-12-25T10:04:00Z", message: { content: [{ type: "tool_use", id: "t3", name: "SendMessage", input: { to: "web", summary: "s", message: "[from api] ok" } }] } },
   ];
   jsonl(path.join(projects, "s1.jsonl"), talk);
   jsonl(path.join(projects, "private.jsonl"), talk);
   runIn("", { CLAUDE_CODE_SESSION_ID: "s1" }, "--done", "app", "api", "exports");
   runIn("", { CLAUDE_CODE_SESSION_ID: "old" }, "--done", "app", "api", "long ago");
   assert.strictEqual(run("--session", "s1"), "10:00 user: [from web] make exports\n" +
-    `10:01 agent: A queue fits better. ${"x".repeat(279)}…\n10:02 tool: Bash npm test\n10:02 tool: Bash npm run lint\n10:03 error: no such script\n`);
+    `10:01 agent: A queue fits better. ${"x".repeat(279)}…\n10:02 tool: Bash npm test\n10:02 tool: Bash npm run lint\n10:03 error: no such script\n10:00 user: [from web] and imports\n10:04 tool: SendMessage web: [from api] ok\n`);
   const queue = run("--session", "s1", "QUEUE");
   assert.ok(queue.includes("agent: A queue\nfits better.") && queue.includes("output: 14 passed, queue ok") && !queue.includes("lint"));
   assert.strictEqual(run("--session", "s1", "nothing"), "Nothing found.\n");
@@ -295,7 +316,7 @@ test("an old session is read in short or by a word, and only if a journal knows 
 });
 
 test("the session is cleared only when the turn ended with a recorded task", () => {
-  const { home, run, runIn, teamFile, read } = setup();
+  const { home, run, runIn, teamFile, read, state } = setup();
   run(teamFile("app", app));
   const transcript = path.join(home, "t.jsonl");
   const cleared = (name, lines, input = {}, status = "idle") => {
@@ -321,6 +342,8 @@ test("the session is cleared only when the turn ended with a recorded task", () 
   assert.ok(!cleared("api", [...finished.slice(0, 4), result("d", "the summary is empty", true), answer("Hm.")]));
   assert.ok(!cleared("api", [...finished, said("one more thing"), answer("What?")]));
   assert.ok(!cleared("api", [...finished, { type: "attachment", attachment: { type: "queued_command", prompt: "late" } }, answer("Yes")]));
+  assert.ok(!cleared("api", [...finished, peer("[from web] one more thing"), answer("What?")]));
+  assert.ok(cleared("api", [...finished.slice(0, 3), said("Stop hook feedback: ...", { isMeta: true }), ...finished.slice(3)]));
   assert.ok(!cleared("api", [...finished, bash("b", "ls"), result("b", "")]));
   assert.ok(!cleared("api", []));
   // the user is writing to it: /clear would go into their text
@@ -341,6 +364,14 @@ test("the session is cleared only when the turn ended with a recorded task", () 
   runIn('{"source":"clear","session_id":"s1"}', {}, "--hook-start", "app", "api");
   cleared("api", [said("hi"), answer("hi")]);
   assert.strictEqual(JSON.parse(read("app", "api.session.json")).cleared, false);
+  // cleared while the hook was waiting: not again
+  fs.mkdirSync(path.join(home, "bin"));
+  fs.writeFileSync(path.join(home, "bin", "sleep"), `#!/bin/sh\necho '{"cleared":true}' > '${state("app", "api.session.json")}'\n`, { mode: 0o755 });
+  const { PATH } = process.env;
+  process.env.PATH = path.join(home, "bin") + ":" + PATH;
+  assert.ok(!cleared("api", finished));
+  process.env.PATH = PATH;
+  assert.ok(cleared("api", finished));
 });
 
 test("without a file: the team of this folder, its lead goes on with its latest conversation", () => {
@@ -374,7 +405,7 @@ test("without a file: the team of this folder, its lead goes on with its latest 
   fs.rmSync(path.join(home, "calls"));
   here("cards");
   const starts = calls().filter((c) => c.startsWith("agent start"));
-  assert.deepStrictEqual(starts.map((c) => c.split(" -- ")[1].split(" ").slice(0, 2).join(" ")).sort(), [
+  assert.deepStrictEqual(starts.map((c) => c.split(" -- ")[1].split(" ").slice(2, 4).join(" ")).sort(), [
     "--append-system-prompt-file " + state("cards", "bff.md"), "--append-system-prompt-file " + state("cards", "web.md"), "--resume s1",
   ]);
   assert.strictEqual(status("other")[0], 3);
@@ -538,7 +569,7 @@ test("nothing is typed into an agent's input box while the user is writing there
   runIn("{}", { HERDR_ENV: "1", HERDR_PANE_ID: "w9:p1" }, "--hook-stop", "app", "api");
   assert.deepStrictEqual(prompts().filter((c) => / (api|w9:p1) /.test(c)), []);
   const came = runIn("{}", {}, "--hook-prompt", "app", "api");
-  assert.match(came, /^Messages that came while the user was writing this one\. They are not from the user/);
+  assert.match(came, /^Messages that came while nothing could be typed here\. They are not from the user/);
   assert.match(came, /\n\[job 1, step 1 of \d\] One\n/);
   assert.strictEqual(runIn("{}", {}, "--hook-prompt", "app", "api"), ""); // once
   assert.ok(!fs.existsSync(state("app", "api.pending.jsonl")));
@@ -574,24 +605,278 @@ test("nothing is typed into a question that Claude Code asks the user, also when
   for (let i = 0; i < 50 && !prompts().length; i++) execFileSync("sleep", ["0.2"]);
   assert.match(prompts().join("\n"), /^agent prompt api \[job 1, step 1 of \d\] One/);
   assert.ok(!fs.existsSync(state("app", "api.pending.jsonl")));
+
+  // the user's comments from the git diff window: the same way
+  assert.strictEqual(runIn("1. a.ts:2\nWhy?", {}, "--comments", "app", "api"), "");
+  assert.match(prompts().at(-1), /^agent prompt api 1\. a\.ts:2/);
+  fs.writeFileSync(path.join(home, "asking-api"), "");
+  assert.match(runIn("2. b.ts:1", {}, "--comments", "app", "api"), /"api" can't take a message now/);
+  assert.match(runIn("{}", {}, "--hook-prompt", "app", "api"), /except comments on your changes[^]*2\. b\.ts:1/);
+  assert.throws(() => runIn("x", {}, "--comments", "app", "nobody"), /no agent "nobody"/);
 });
 
-test("a usage limit that ends a turn is noted until the agent's next prompt", () => {
-  const { home, run, runIn, teamFile, state, read } = setup();
-  run(teamFile("app", app));
-  assert.strictEqual(JSON.parse(read("app", "web.settings.json")).hooks.StopFailure, undefined); // no graph, nobody to tell
+// the team graph as install.sh puts it: it knows about open questions, usage limits and who waits for whom
+const installGraph = (home) => {
   fs.mkdirSync(path.join(home, ".claude", "hooks"), { recursive: true });
   fs.copyFileSync(path.join(__dirname, "agent-graph.py"), path.join(home, ".claude", "hooks", "agent-graph.py"));
+};
+// what the fake herdr was asked for since the last look: the messages as [to, text], and the notifications
+const asked = (home) => {
+  const file = path.join(home, "calls");
+  const calls = (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "").split(/^(?=agent |api |pane |tab |workspace |notification )/m);
+  fs.rmSync(file, { force: true });
+  return {
+    sent: calls.filter((c) => c.startsWith("agent prompt ")).map((c) => c.match(/^agent prompt (\S+) ([^]*)\n$/).slice(1)),
+    alerts: calls.filter((c) => c.startsWith("notification show ")).map((c) => c.trim()),
+  };
+};
+
+test("an error that ends a turn: the lead is told; the user, if only they can help, if it is the lead, or the third time", () => {
+  const { home, run, runIn, teamFile, read, state } = setup();
   run(teamFile("app", app));
-  const [{ matcher, hooks }] = JSON.parse(read("app", "web.settings.json")).hooks.StopFailure;
-  assert.strictEqual(matcher, "rate_limit");
-  execFileSync("sh", ["-c", hooks[0].command], {
-    env: { ...process.env, HOME: home, XDG_STATE_HOME: path.join(home, "state") },
-    input: JSON.stringify({ error: "rate_limit", last_assistant_message: "You've hit your session limit · resets 3:45pm (UTC)" }),
+  const fails = (name, error, text) => {
+    asked(home);
+    const said = { hook_event_name: "StopFailure", error, last_assistant_message: text };
+    assert.strictEqual(runIn(JSON.stringify(said), {}, "--hook-error", "app", name), "");
+    return asked(home);
+  };
+  const works = (name) => runIn("{}", {}, "--hook-stop", "app", name);
+
+  // the same agent twice: the lead can tell it to go on
+  for (let i = 0; i < 2; i++) {
+    const { sent, alerts } = fails("api", "server_error", "API Error: 529\nOverloaded");
+    assert.deepStrictEqual([sent.length, sent[0][0], alerts], [1, "web", []]);
+    assert.match(sent[0][1], /^\[from api\] An automatic message[^]*"api" has stopped on an error[^\n]*: API Error: 529 Overloaded \(server_error\)\n\n[^]*write to "api" that it should go on/);
+  }
+  // the third time in a row it goes to the user, once; the lead hears of the serious problem
+  const third = fails("api", "server_error", "API Error: 529 Overloaded");
+  assert.match(third.alerts[0], /^notification show app: api needs your decision --body "api" has stopped on an error: API Error: 529 Overloaded \(server_error\) /);
+  assert.deepStrictEqual(third.sent.map((m) => m[0]), ["web"]);
+  assert.match(third.sent[0][1], /^\[from api\] Serious problem 1, [^]*third time in a row/);
+  assert.deepStrictEqual(fails("api", "server_error", "API Error: 529 Overloaded"), { sent: [], alerts: [] });
+  // a turn that ends well closes it and starts the count again
+  works("api");
+  assert.match(run("--problems", "app"), /^✓ 1 · [^]*by api: it works again/);
+  assert.ok(!fs.existsSync(state("app", "api.error.json")));
+  assert.match(fails("api", "server_error", "API Error: 500").sent[0][1], /An automatic message/);
+  works("api");
+  assert.strictEqual((run("--problems", "app").match(/^[✓⚠]/gm) || []).length, 1);
+
+  // a login, an account: nobody but the user can help
+  const login = fails("worker", "authentication_failed", "Please run /login · API Error: 401");
+  assert.match(login.alerts[0], /worker needs your decision --body "worker" has stopped on an error: Please run \/login · API Error: 401 \(authentication_failed\)/);
+  // nobody but the lead follows the team, so when it stops, the user is told
+  const lead = fails("web", "server_error", "API Error: 500");
+  assert.deepStrictEqual([lead.sent, lead.alerts.length], [[], 1]);
+  assert.match(run("--problems", "app"), /⚠ 3 · [^]*It is the lead of the team/);
+  assert.deepStrictEqual(fails("nobody", "server_error", "x"), { sent: [], alerts: [] });
+  assert.deepStrictEqual(JSON.parse(read("app", "web.error.json")), { times: 1, problem: "3" });
+});
+
+test("messages: native: these agents write with SendMessage of Claude Code, which is allowed to teammates only", () => {
+  const { home, run, runIn, teamFile, state, read } = setup();
+  run(teamFile("ops", "boss ~/boss Ops coordinator\ndb ~/db Database\n"));
+  const file = teamFile("app", "web ~/web Lead\n  messages: native\n  check: make web\napi ~/api API\n  check: make api\n  messages: native  \nworker ~/worker Jobs\n");
+  run(file);
+  assert.strictEqual(read("app", "team.tsv"), `web\t${home}/web\tLead\napi\t${home}/api\tAPI\nworker\t${home}/worker\tJobs\n`);
+  assert.strictEqual(read("app", "checks.tsv"), "web\tmake web\napi\tmake api\n");
+  const how = () => ["web", "api", "worker"].map((n) => {
+    const rules = read("app", n + ".md");
+    const native = rules.includes(`\nHow to message an agent: with the tool SendMessage. `) && rules.includes(`message: "[from ${n}] <text>"`);
+    assert.strictEqual(rules.includes("with the Bash tool only:"), !native);
+    assert.ok(rules.includes(`herdr agent prompt <name> "[from ${n}] <text>"`)); // the way back for the others
+    return native;
   });
-  assert.strictEqual(JSON.parse(read("app", "web.limit.json")).text, "resets 3:45pm");
-  runIn("{}", {}, "--hook-prompt", "app", "web");
-  assert.ok(!fs.existsSync(state("app", "web.limit.json")));
+  assert.deepStrictEqual(how(), [true, true, false]);
+  runIn("", { cwd: home }, path.join(home, "app.txt"));
+  fs.mkdirSync(path.join(home, "web"));
+  runIn("", { cwd: path.join(home, "web"), HERDR_ENV: "1" }); // from its folder, by team.tsv: it stays
+  assert.deepStrictEqual(how(), [true, true, false]);
+
+  fs.mkdirSync(path.join(home, ".claude", "sessions"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".claude", "sessions", "7.json"), '{"name":"web","messagingSocketPath":"/tmp/cc-socks/7.sock"}');
+  const send = (name, to) => {
+    const out = runIn(JSON.stringify({ tool_name: "SendMessage", tool_input: { to, message: "x" } }), {}, "--hook-send", "app", name);
+    return out && JSON.parse(out).hookSpecificOutput.permissionDecision;
+  };
+  fs.writeFileSync(path.join(home, ".claude", "sessions", "6.json"), '{"name":"web"}'); // a session without an address
+  // by name, with the mark of one of several sessions, and by the address in a message (/tmp is /private/tmp on macOS); also
+  // from an agent without the line
+  assert.deepStrictEqual(["web", "worker [3fa9c1]", "uds:/tmp/cc-socks/7.sock", "uds:/private/tmp/cc-socks/7.sock"].map((to) => send("api", to)),
+    ["allow", "allow", "allow", "allow"]);
+  assert.strictEqual(send("worker", "api"), "allow");
+  // the lead of another team only by the lead; nobody else: Claude Code asks or decides itself
+  assert.deepStrictEqual(["boss", "db", "stranger", "uds:/tmp/cc-socks/8.sock", "uds:", ""].map((to) => send("web", to)), ["allow", "", "", "", "", ""]);
+  assert.strictEqual(send("api", "boss"), "");
+
+  run(teamFile("app", "web ~/web Lead\napi ~/api API\nworker ~/worker Jobs\n"));
+  assert.deepStrictEqual(how(), [false, false, false]);
+  assert.ok(fs.existsSync(state("app", "messages.tsv")));
+});
+
+test("a usage limit that ends a turn is only noted, until the agent's next prompt: Claude Code goes on by itself", () => {
+  const { home, runIn, run, teamFile, state, read } = setup();
+  installGraph(home);
+  run(teamFile("app", app));
+  asked(home);
+  const limit = { error: "rate_limit", last_assistant_message: "You've hit your session limit · resets 3:45pm (UTC)" };
+  runIn(JSON.stringify(limit), {}, "--hook-error", "app", "api");
+  assert.strictEqual(JSON.parse(read("app", "api.limit.json")).text, "resets 3:45pm");
+  assert.deepStrictEqual(asked(home), { sent: [], alerts: [] });
+  runIn('{"prompt":"go on"}', {}, "--hook-prompt", "app", "api");
+  assert.ok(!fs.existsSync(state("app", "api.limit.json")));
+  // too many requests at the moment are an error like any other
+  runIn(JSON.stringify({ error: "rate_limit", last_assistant_message: "API Error: Request rejected (429)" }), {}, "--hook-error", "app", "api");
+  assert.match(asked(home).sent[0][1], /Request rejected \(429\) \(rate_limit\)/);
+});
+
+test("an agent that stops in the middle of its job step is asked about it once, then the lead is told", () => {
+  const { home, run, runIn, teamFile, state } = setup();
+  installGraph(home);
+  run(teamFile("app", app));
+  const prompt = (name, text) => runIn(JSON.stringify({ prompt: text }), {}, "--hook-prompt", "app", name);
+  const stops = (name, more = {}) => {
+    asked(home);
+    const out = runIn(JSON.stringify({ stop_hook_active: false, last_assistant_message: "Which date\nformat?", ...more }), {}, "--hook-step", "app", name);
+    return [out && JSON.parse(out), asked(home).sent];
+  };
+  const again = { stop_hook_active: true };
+  const nothing = ["", []];
+  prompt("api", "[from web] a question");
+  assert.deepStrictEqual(stops("api"), nothing); // no job
+  run("--job", "app", "web", 'Export to "CSV"', "api", "POST /exports", "worker", "Build the file");
+  assert.deepStrictEqual(stops("worker"), nothing); // not its turn yet
+
+  prompt("api", '\n\n<pasted_content id="ef1f">\n[job 1, step 1 of 2] Export to "CSV"\n</pasted_content id="ef1f">'); // a long text comes like this
+  const [first, silent] = stops("api");
+  assert.deepStrictEqual([first.decision, silent], ["block", []]);
+  assert.match(first.reason, /^Your step of job 1 \(Export to "CSV"\) is not finished, and the next agent waits for it\./);
+  assert.ok(first.reason.includes(`${self} --done app api --step 1 "<summary>"`) && first.reason.includes('"[from api, reply needed]"'));
+  const [out, sent] = stops("api", again);
+  assert.deepStrictEqual([out, sent.length, sent[0][0]], ["", 1, "web"]);
+  assert.match(sent[0][1], /^\[job 1, step 1 of 2 is stuck\] Export to "CSV"\n\n"api" has ended its turn without finishing[^]*Its last words:\nWhich date\nformat\?\n[^]*The next step has not started\.[^]*--serious app web "/);
+  assert.deepStrictEqual(stops("api"), nothing); // the lead knows
+
+  // three times per step: the last time it says so
+  for (const n of [2, 3]) {
+    prompt("api", "[from web] ISO 8601, go on");
+    assert.strictEqual(stops("api")[0].decision, "block");
+    const text = stops("api", again)[1][0][1];
+    assert.ok(text.includes(`It is time ${n} with this step.`));
+    assert.strictEqual(text.includes("You are not told about it again"), n === 3);
+  }
+  prompt("api", "[from web] go on");
+  assert.deepStrictEqual(stops("api", again), nothing);
+
+  // the next step, and the reasons to stop that are known
+  run("--done", "app", "api", "--step", "1", "Done");
+  const mine = (text = "[job 1, step 2 of 2] Export") => prompt("worker", text);
+  mine("Add a log line too"); // the user is there
+  assert.deepStrictEqual(stops("worker"), nothing);
+  mine();
+  const logs = path.join(home, "state", "herdr-agent-graph");
+  fs.mkdirSync(logs, { recursive: true });
+  const line = (from, to, more) => JSON.stringify({ ts: Date.now() / 1000, from, to, text: "x", ...more }) + "\n";
+  fs.writeFileSync(path.join(logs, "team-app.jsonl"), line("worker", "api", { ask: true }));
+  assert.deepStrictEqual(stops("worker"), nothing); // it waits for api
+  fs.appendFileSync(path.join(logs, "team-app.jsonl"), line("api", "worker"));
+  assert.strictEqual(stops("worker")[0].decision, "block");
+  // a command left running wakes it up: it is reminded of the step, the lead is not bothered
+  assert.deepStrictEqual(stops("worker", { ...again, background_tasks: [{ id: "b1", status: "running" }] }), nothing);
+  fs.writeFileSync(state("app", "worker.pending.jsonl"), '{"job":1,"text":"x"}\n'); // a message starts its next turn
+  assert.deepStrictEqual(stops("worker"), nothing);
+  fs.rmSync(state("app", "worker.pending.jsonl"));
+  run("--serious", "app", "worker", "Needs a key"); // it waits for the user
+  assert.deepStrictEqual(stops("worker"), nothing);
+  run("--solved", "app", "worker", "1");
+
+  // the lead's own step: there is nobody to tell but itself
+  run("--done", "app", "worker", "--step", "1", "Done");
+  prompt("web", '[job 1, final check] Export to "CSV"');
+  assert.match(stops("web")[0].reason, /^The final check of job 1 \([^)]*\) is not finished\. [^]*settle it with the agent whose part it is/);
+  assert.deepStrictEqual(stops("web", again), nothing);
+  run("--stop-job", "app", "1");
+  assert.deepStrictEqual(stops("web"), nothing);
+});
+
+test("a finished task is saved only if the check of the project passes, and it runs only when the files have changed", () => {
+  const { home, run, teamFile, read, state } = setup();
+  const git = (...args) => execFileSync("git", ["-C", path.join(home, "repo"), "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { encoding: "utf8" });
+  const file = (name, text) => fs.writeFileSync(path.join(home, "repo", name), text);
+  // the project is a folder of a repository; the check notes its runs outside of it and leaves a file of its own
+  fs.mkdirSync(path.join(home, "repo", "api"), { recursive: true });
+  git("init", "-q");
+  file(".gitignore", "*.log\n");
+  file("api/a.txt", "1");
+  file("other.txt", "1");
+  git("add", ".");
+  git("commit", "-qm", "one");
+  const check = 'echo x >> "$HOME/runs"; date +%N > made; grep -q broken a.txt && { echo "a.txt is broken" >&2; exit 3; }; true';
+  run(teamFile("app", `web ~/web Lead\n  check: test ! -f ~/bad\napi ~/repo/api API\n  check: ${check}\nworker ~/worker Jobs\n`));
+  const runs = () => (fs.existsSync(path.join(home, "runs")) ? fs.readFileSync(path.join(home, "runs"), "utf8").length / 2 : 0);
+  const journal = () => (fs.existsSync(state("app", "journal.jsonl")) ? read("app", "journal.jsonl").trim().split("\n").map((l) => JSON.parse(l).text) : []);
+  const done = (name, ...args) => {
+    asked(home);
+    try {
+      return [run("--done", "app", name, ...args), "", asked(home).sent];
+    } catch (e) {
+      return ["", e.stderr, asked(home).sent];
+    }
+  };
+
+  // passes: saved; the same files once more, also committed: no need to run it again; any change: it runs
+  assert.match(done("api", "First")[0], /^Saved/);
+  assert.match(done("api", "Second")[0], /^Saved/);
+  git("add", ".");
+  git("commit", "-qm", "two");
+  assert.match(done("api", "Third")[0], /^Saved/);
+  file("other.txt", "2"); // not in its folder
+  file("api/x.log", "ignored by git");
+  assert.match(done("api", "Fourth")[0], /^Saved/);
+  assert.strictEqual(runs(), 1);
+  file("api/new.txt", "x");
+  const repo = () => [git("status", "--porcelain").replace(/.*api\/made\n/, ""), git("count-objects")];
+  const before = repo();
+  assert.match(done("api", "Fifth")[0], /^Saved/);
+  assert.strictEqual(runs(), 2);
+  assert.deepStrictEqual(repo(), before); // the repository is left alone
+
+  // fails: not saved; not even as a failure of somebody else before it has been run on these files
+  file("api/a.txt", "broken");
+  assert.match(done("api", "--unchecked", "not mine", "Sixth")[1], /not saved\. The check has not failed on the files as they are now/);
+  const [, failure, nobody] = done("api", "Sixth");
+  assert.match(failure, /not saved, the check failed \(exit status 3\)[^]*a\.txt is broken\n[^]*fix the problem and run the same command again\.[^]*--unchecked "<the reason>"/);
+  assert.deepStrictEqual(nobody, []);
+  done("api", "Sixth");
+  const [, third, told] = done("api", "Sixth");
+  assert.match(third, /failed 3 times, so the lead is told/);
+  assert.match(told[0][1], /^\[from api\] An automatic message[^]*The check of "api" has failed 3 times: [^]*a\.txt is broken\n[^]*write to "api" how to go on/);
+  assert.ok(!journal().includes("Sixth"));
+  // cleared by the user in the middle of it: no check
+  assert.match(done("api", "--open", "Half of it")[0], /^Saved/);
+  // its reason is recorded and the lead learns of it; the same files don't fail again
+  const [saved, , report] = done("api", "--unchecked", "a.txt was broken before", "Sixth\nmore");
+  assert.match(saved, /^Saved/);
+  assert.strictEqual(journal().at(-1), "Sixth\nmore\n(saved although the check of the project fails: a.txt was broken before)");
+  assert.strictEqual(report[0][0], "web");
+  assert.match(report[0][1], /^\[from api\] An automatic message, a report: [^]*Its reason: a\.txt was broken before\nThe task: Sixth\n/);
+  assert.match(done("api", "Seventh")[0], /^Saved/);
+  assert.strictEqual(runs(), 5);
+
+  // a step of a job can't go on without its check
+  run("--job", "app", "web", "Job", "api", "Do it");
+  assert.match(done("api", "--step", "1", "--unchecked", "not mine", "Eighth")[1], /not saved\. The next step builds on yours/);
+  // the lead is checked too, there is nobody above it to tell; its folder is not in git: checked every time
+  fs.mkdirSync(path.join(home, "web"));
+  assert.match(done("web", "--step", "none", "Ninth")[0], /^Saved/);
+  fs.writeFileSync(path.join(home, "bad"), "");
+  done("web", "Tenth");
+  done("web", "Tenth");
+  const [, last, sent] = done("web", "Tenth");
+  assert.match(last, /It has failed 3 times\. If you don't know how to fix it, it is a serious problem: [^\n]*--serious app web/);
+  assert.deepStrictEqual(sent, []);
+  assert.match(done("web", "--unchecked", "the file is yours", "Tenth")[0], /^Saved/);
+  assert.match(done("worker", "No check")[0], /^Saved/);
 });
 
 test("a job goes on only after the check of the project passes; after three failures the lead is told", () => {
@@ -649,7 +934,7 @@ test("a job goes on only after the check of the project passes; after three fail
   prompts();
   run("--job", "app", "web", "Two", "api", "Endpoint");
   assert.match(prompts()[0], /timeout of 600000: npm run test\n/);
-  assert.ok(fs.existsSync(state("app", "jobs", "1.log")));
+  assert.ok(fs.existsSync(state("app", "api.check.log")));
 });
 
 test("a serious problem reaches the user and the lead, and stays open until it is solved", () => {

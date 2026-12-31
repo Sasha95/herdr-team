@@ -13,14 +13,14 @@ mkdir -p "$HOME/.claude/hooks"
 cp agent-graph.sh agent-graph.py team-schedule.py "$HOME/.claude/hooks/"
 echo "hook: ~/.claude/hooks/agent-graph.sh, team graph: ~/.claude/hooks/agent-graph.py, schedule: ~/.claude/hooks/team-schedule.py"
 
-# 2. Claude Code runs it on PreToolUse (Bash), SubagentStart and SubagentStop
+# 2. Claude Code runs it on PreToolUse (Bash and SendMessage), SubagentStart and SubagentStop
 settings=$HOME/.claude/settings.json
 [ -f "$settings" ] || echo '{}' > "$settings"
 new=$(jq --arg cmd "sh '$HOME/.claude/hooks/agent-graph.sh'" '
   def add(ev; entry):
-    if any(.hooks[ev][]?.hooks[]?; .command | tostring | contains("agent-graph.sh")) then .
+    if any(.hooks[ev][]? | select(.matcher // "" | . == "" or contains(entry.matcher // "")) | .hooks[]?; .command | tostring | contains("agent-graph.sh")) then .
     else .hooks[ev] += [entry + {hooks: [{type: "command", command: $cmd, timeout: 5}]}] end;
-  add("PreToolUse"; {matcher: "Bash"}) | add("SubagentStart"; {}) | add("SubagentStop"; {})' "$settings")
+  add("PreToolUse"; {matcher: "Bash"}) | add("PreToolUse"; {matcher: "SendMessage"}) | add("SubagentStart"; {}) | add("SubagentStop"; {})' "$settings")
 if [ "$new" = "$(jq . "$settings")" ]; then
   echo "Claude Code: hook already registered in ~/.claude/settings.json"
 else

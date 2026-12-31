@@ -149,6 +149,32 @@ test("a message to another team goes to the logs of both teams", () => {
   assert.deepStrictEqual(log(dir, "ops"), [e]);
 });
 
+test("a message sent with Claude Code's SendMessage is a link and is logged like the others", () => {
+  const { dir, hook, calls } = setup();
+  teams(dir, { demo: ["lead", "helper"] });
+  // the address in a message that is being answered: Claude Code notes for every session its name and its socket
+  fs.mkdirSync(path.join(dir, "claude", "sessions"), { recursive: true });
+  const session = (pid, name) => fs.writeFileSync(path.join(dir, "claude", "sessions", pid + ".json"), JSON.stringify({ pid, name, messagingSocketPath: `/tmp/cc-socks/${pid}.sock` }));
+  session(11, "other");
+  session(12, "helper");
+  const send = (tool_input) => hook("w1:p1", { hook_event_name: "PreToolUse", tool_name: "SendMessage", tool_input }, { CLAUDE_CONFIG_DIR: path.join(dir, "claude") });
+  send({ to: "helper", message: "[from lead, reply needed] which\nfield?", summary: "a question" });
+  send({ to: "uds:/private/tmp/cc-socks/12.sock", message: "[from lead] thanks to `you`" });
+  send({ to: "helper [3fa9c1]", message: "[from lead] again" });
+  send({ to: "helper", message: "", notify_when_idle: true }); // no message
+  send({ to: "uds:/tmp/cc-socks/99.sock", message: "nobody knows who that is" });
+  const e = { from: "lead", to: "helper", from_team: "demo", to_team: "demo" };
+  assert.deepStrictEqual(log(dir, "demo"), [
+    { ...e, text: "which\nfield?", ask: true },
+    { ...e, text: "thanks to `you`" },
+    { ...e, text: "again" },
+  ]);
+  assert.deepStrictEqual(calls().slice(0, 2), [
+    { pane: "w1:p1", calls_out: "→ helper", calls_in: "" },
+    { pane: "w1:p2", calls_out: "", calls_in: "← lead" },
+  ]);
+});
+
 test("the graph: parser, team log, team nodes and frames at several sizes", () => {
   assert.strictEqual(execFileSync("python3", [path.join(__dirname, "agent-graph.py"), "selftest"], { encoding: "utf8" }), "ok\n");
 });
