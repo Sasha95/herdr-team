@@ -630,7 +630,7 @@ EOF
   if [ "$1" = "$lead" ]; then
     cat <<EOF
 9. The user reports bugs and inaccuracies to you. First find the work in the journal, then forward the problem to the agent who did it: the user's words verbatim, the journal entry with its session id and the files to start with. If several agents took part, decide by their entries whose part it is. If the agent could not fix it, have it read the old session (rule 8) before the next attempt. When it is fixed, tell the user in brief.
-10. When a task needs several agents one after another, each building on the result of the one before, don't pass it along by messages: start a job with all its steps in order: $self --job $label $1 "<what the user asked for>" <name> "<task>" <name> "<task>" ... Each task says all its agent needs to know except the earlier results, which are added by themselves. When an agent finishes its step, the check of its project (tests, build) runs by itself; if it fails, the agent fixes the problem first. When it passes, you get a report and the next agent starts at once. The user doesn't check the steps, only the final result: the last step is yours, a check of the whole job. If an agent is stuck (you are told when its check has failed three times) or did the wrong thing, help it; if the team can't get it going, it is a serious problem (see below); if the plan itself is wrong, stop the job ($self --stop-job $label <job>) and start a new one. Jobs and where they are: $self --jobs $label. Parts that don't depend on each other go out as ordinary messages, at the same time.
+10. When a task needs several agents one after another, each building on the result of the one before, don't pass it along by messages: start a job. Before you start, stop or repair a job, use the skill herdr-team:job, it says how. Jobs and where they are: $self --jobs $label. Parts that don't depend on each other go out as ordinary messages, at the same time.
 EOF
   fi
   if [ "$1" = "$lead" ]; then middle="It is yours to decide, also when a teammate brings it to you: answer with a decision or a next attempt, have another agent help, look into it yourself. Tell the user about it in the final result."
@@ -650,6 +650,32 @@ The message may span several lines. It arrives even if the agent is busy: it wil
 EOF
 }
 
+# lead_skills NAME: what the lead needs only now and then, as a Claude Code plugin that only the lead loads (--plugin-dir).
+# The rules say when to use a skill, the skill says how.
+lead_skills() {
+  mkdir -p "$dir/lead-skills/.claude-plugin" "$dir/lead-skills/skills/job"
+  echo '{"name": "herdr-team", "version": "1.0.0", "description": "Skills of the lead of a Herdr agent team"}' > "$dir/lead-skills/.claude-plugin/plugin.json"
+  cat > "$dir/lead-skills/skills/job/SKILL.md" <<EOF
+---
+name: job
+description: How to start, repair and stop a job, a chain of steps in the Herdr agent team. Use it when a task needs several agents one after another, each building on the result of the one before, and when a step of a job is stuck or went wrong.
+---
+Start a job with all its steps in order:
+
+  $self --job $label $1 "<what the user asked for>" <name> "<task>" <name> "<task>" ...
+
+- Each task says all its agent needs to know except the earlier results, which are added by themselves.
+- When an agent finishes its step, the check of its project (tests, build) runs by itself; if it fails, the agent fixes the problem first. When it passes, you get a report and the next agent starts at once.
+- The user doesn't check the steps, only the final result: the last step is yours, a check of the whole job.
+
+If something goes wrong:
+
+- An agent is stuck (you are told when its check has failed three times) or did the wrong thing: help it. If the team can't get it going, it is a serious problem by your team rules.
+- The plan itself is wrong: stop the job and start a new one: $self --stop-job $label <job>
+- Jobs and where they are: $self --jobs $label
+EOF
+}
+
 # without a file the user goes to the lead, in this terminal unless it is in Herdr already
 here=false attach=false
 if [ $# -eq 0 ]; then
@@ -659,10 +685,12 @@ fi
 
 # start NAME PANE PATH SESSION: Claude Code in the pane, going on with SESSION if there is one
 start() {
+  skills=
+  [ "$1" = "$lead" ] && skills=$dir/lead-skills
   # a fresh shell takes a moment before it accepts a command
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     out=$("$herdr" agent start "$1" --kind claude --pane "$2" -- ${4:+--resume "$4"} \
-      --append-system-prompt-file "$dir/$1.md" --settings "$dir/$1.settings.json" </dev/null 2>&1)
+      --append-system-prompt-file "$dir/$1.md" --settings "$dir/$1.settings.json" ${skills:+--plugin-dir "$skills"} </dev/null 2>&1)
     case $out in *agent_pane_busy*) sleep 1 ;; *) break ;; esac
   done
   echo "$1: $(printf '%s' "$out" | jq -r '.result.type // .error.message' 2>/dev/null) ($2, $3)"
@@ -677,14 +705,14 @@ printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
   status_line=
   [ -f "$graph" ] && status_line="python3 '$graph' statusline '$label' '$name'"
   leads_team=false
-  [ "$name" = "$lead" ] && leads_team=true
+  [ "$name" = "$lead" ] && leads_team=true && lead_skills "$name"
   { printf '%s\n' "$members" | awk -F'\t' -v me="$name" '$1 != me { print $1 }'
     if $leads_team; then printf '%s\n' "$leads" | cut -f2; fi; } | grep . |
     jq -R . | jq -cs --argjson lead "$leads_team" --arg self "$self" --arg team "$label" --arg me "$name" --arg sl "$status_line" \
       '{permissions: {allow: ([.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"]
            + ["Bash(\($self) --done \($team) \($me):*)", "Bash(\($self) --journal \($team):*)", "Bash(\($self) --session:*)",
               "Bash(\($self) --serious \($team) \($me):*)", "Bash(\($self) --solved \($team) \($me):*)", "Bash(\($self) --problems \($team))"]
-           + if $lead then ["Bash(\($self) --teams)", "Bash(\($self) --job \($team) \($me):*)", "Bash(\($self) --jobs \($team))", "Bash(\($self) --stop-job \($team):*)"] else [] end)},
+           + if $lead then ["Bash(\($self) --teams)", "Bash(\($self) --job \($team) \($me):*)", "Bash(\($self) --jobs \($team))", "Bash(\($self) --stop-job \($team):*)", "Skill(herdr-team:job)"] else [] end)},
         hooks: {
           SessionStart: [{matcher: "startup|clear", hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-start \($team | @sh) \($me | @sh)"}]}],
           PreCompact: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-compact \($team | @sh) \($me | @sh)"}]}],

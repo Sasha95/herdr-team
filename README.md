@@ -102,7 +102,7 @@ Each agent gets the team roster and the rules in its system prompt (full text in
 7. A finished task goes to the team journal, see [Journal and clean sessions](#journal-and-clean-sessions).
 8. Finished work is continued from its journal entry. If that is not enough, or the first fix didn't work, the agent reads the old session instead of guessing.
 9. The lead takes your bug reports, finds the work in the journal and forwards the problem to the agent who did it.
-10. Work that goes from one agent to the next is started by the lead as a job, see [Jobs](#jobs-one-step-after-another).
+10. Work that goes from one agent to the next is started by the lead as a job, see [Jobs](#jobs-one-step-after-another). How to run one is not in the prompt but in a [skill](https://code.claude.com/docs/en/skills), `herdr-team:job`: Claude Code loads its text only when the lead uses it, and only the lead has it.
 
 Agents write to each other with `herdr agent prompt <name> "[from web] …"`. The message arrives even if the recipient is busy. The `[from X]` prefix tells an agent's message apart from yours. An agent that waits for an answer writes `[from X, reply needed]`: from this the graph knows who waits for whom.
 
@@ -242,15 +242,18 @@ Each agent may write without confirmation only to members of its own team: `Bash
 
 ### Files and restarting
 
-The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the permissions and hooks in `<name>.settings.json` next to it, the journal in `journal.jsonl`, when each scheduled task was last given in `schedule.json`, and the team roster in `team.tsv` (other teams learn about this team from it). The team name is the team file name without `.txt`. The message log for the graph is `~/.local/state/herdr-agent-graph/team-<team>.jsonl`.
+The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the skills of the lead in `lead-skills/` next to it, the permissions and hooks in `<name>.settings.json` next to it, the journal in `journal.jsonl`, when each scheduled task was last given in `schedule.json`, and the team roster in `team.tsv` (other teams learn about this team from it). The team name is the team file name without `.txt`. The message log for the graph is `~/.local/state/herdr-agent-graph/team-<team>.jsonl`.
 
 To restart an agent and keep its conversation, exit it (`/exit`) and run in the same pane:
 
 ```bash
 herdr agent start web --kind claude --pane "$HERDR_PANE_ID" -- --resume <id> \
   --append-system-prompt-file ~/.local/state/herdr-team/app/web.md \
-  --settings ~/.local/state/herdr-team/app/web.settings.json
+  --settings ~/.local/state/herdr-team/app/web.settings.json \
+  --plugin-dir ~/.local/state/herdr-team/app/lead-skills
 ```
+
+The last line is only for the lead: without it the lead has no skill for jobs.
 
 Without `--settings` the permissions are lost and the session is no longer cleared. Without the rules file, the agent forgets the rules after context compaction.
 

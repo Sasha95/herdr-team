@@ -72,7 +72,7 @@ const app = "# name path role\nweb  ~/web   Next.js frontend: pages,  components
 const may = (...names) => names.flatMap((n) => [`Bash(herdr agent prompt ${n}:*)`, `Bash(herdr agent wait ${n}:*)`]);
 const own = (team, name) => [`Bash(${self} --done ${team} ${name}:*)`, `Bash(${self} --journal ${team}:*)`, `Bash(${self} --session:*)`,
   `Bash(${self} --serious ${team} ${name}:*)`, `Bash(${self} --solved ${team} ${name}:*)`, `Bash(${self} --problems ${team})`];
-const leads = (team, name) => [`Bash(${self} --teams)`, `Bash(${self} --job ${team} ${name}:*)`, `Bash(${self} --jobs ${team})`, `Bash(${self} --stop-job ${team}:*)`];
+const leads = (team, name) => [`Bash(${self} --teams)`, `Bash(${self} --job ${team} ${name}:*)`, `Bash(${self} --jobs ${team})`, `Bash(${self} --stop-job ${team}:*)`, "Skill(herdr-team:job)"];
 
 test("starts missing teammates with team rules, leaves running ones alone, opens the graph by the lead", () => {
   const { home, run, teamFile, state, read, allow } = setup();
@@ -87,7 +87,8 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   // the agents start at the same time, so only the order of the other calls is fixed
   const calls = fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n");
   const starts = calls.filter((c) => c.startsWith("agent start"));
-  assert.deepStrictEqual([...new Set(starts)].sort(), [start("web", "w1:p1"), start("worker", "w1:p2")]);
+  // only the lead gets the lead's skills
+  assert.deepStrictEqual([...new Set(starts)].sort(), [`${start("web", "w1:p1")} --plugin-dir ${rules}/lead-skills`, start("worker", "w1:p2")]);
   assert.ok(starts.length > 2); // one found its shell busy and was repeated
   assert.deepStrictEqual(calls.filter((c) => !c.startsWith("agent start")), [
     "api snapshot",
@@ -132,7 +133,15 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   assert.ok(web.includes(`\nOther Herdr teams (fresh list: ${self} --teams):\nnone yet\n`));
   assert.ok(web.includes(`${self} --done app web "<summary>". Your own session is not cleared after it.`));
   assert.ok(web.includes("\n9. The user reports bugs and inaccuracies to you."));
+  // the rule says when to start a job, the skill says how
+  assert.ok(web.includes("\n10. When a task needs several agents one after another") && web.includes("use the skill herdr-team:job"));
+  assert.ok(!web.includes("--job app web"));
+  assert.strictEqual(JSON.parse(read("app", "lead-skills/.claude-plugin/plugin.json")).name, "herdr-team");
+  const skill = read("app", "lead-skills/skills/job/SKILL.md");
+  assert.match(skill, /^---\nname: job\ndescription: .+\n---\n/);
+  assert.ok(skill.includes(`${self} --job app web "<what the user asked for>" <name> "<task>"`) && skill.includes(`${self} --stop-job app <job>`));
   const worker = read("app", "worker.md");
+  assert.ok(!worker.includes("herdr-team:job"));
   assert.ok(worker.includes(`${self} --done app worker "<summary>". End your turn after it: the session is cleared`));
   assert.ok(worker.includes(`${self} --session <session id> [word]`) && !worker.includes("\n9. "));
   assert.ok(worker.includes(`- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n`));
