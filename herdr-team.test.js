@@ -574,6 +574,14 @@ test("nothing is typed into a question that Claude Code asks the user, also when
   for (let i = 0; i < 50 && !prompts().length; i++) execFileSync("sleep", ["0.2"]);
   assert.match(prompts().join("\n"), /^agent prompt api \[job 1, step 1 of \d\] One/);
   assert.ok(!fs.existsSync(state("app", "api.pending.jsonl")));
+
+  // the user's comments from the git diff window: the same way
+  assert.strictEqual(runIn("1. a.ts:2\nWhy?", {}, "--comments", "app", "api"), "");
+  assert.match(prompts().at(-1), /^agent prompt api 1\. a\.ts:2/);
+  fs.writeFileSync(path.join(home, "asking-api"), "");
+  assert.match(runIn("2. b.ts:1", {}, "--comments", "app", "api"), /"api" can't take a message now/);
+  assert.match(runIn("{}", {}, "--hook-prompt", "app", "api"), /except comments on your changes[^]*2\. b\.ts:1/);
+  assert.throws(() => runIn("x", {}, "--comments", "app", "nobody"), /no agent "nobody"/);
 });
 
 test("a usage limit that ends a turn is noted until the agent's next prompt", () => {

@@ -478,15 +478,23 @@ def tell(*command):
     return None if done.returncode == 0 else said(done) or "Herdr could not do it"
 
 
+def team_script(team, name):
+    """Where herdr-team is: the agent's own hooks call it. None if the team was started by an older version."""
+    try:
+        with open(os.path.join(TEAMS, team, f"{name}.settings.json"), encoding="utf-8") as f:
+            return shlex.split(json.load(f)["hooks"]["Stop"][0]["hooks"][0]["command"])[0]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
 def ask_to_clear(team, name):
     """herdr-team --clear: the agent writes down what is open, then its session is cleared. Returns what went wrong."""
-    try:  # where herdr-team is: the agent's own hooks call it
-        with open(os.path.join(TEAMS, team, f"{name}.settings.json"), encoding="utf-8") as f:
-            script = shlex.split(json.load(f)["hooks"]["Stop"][0]["hooks"][0]["command"])[0]
-        done = subprocess.run([script, "--clear", team, name], capture_output=True, text=True, timeout=30)
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
+    script = team_script(team, name)
+    if not script:
         return "run herdr-team again: this team was started by an older version"
-    except subprocess.SubprocessError as e:
+    try:
+        done = subprocess.run([script, "--clear", team, name], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
         return str(e)
     return None if done.returncode == 0 else said(done) or "herdr-team could not do it"
 
@@ -958,8 +966,11 @@ class View:
         folders = [f for f in folders if f]
 
         def work():
-            problem = open_changes(folders, {"HERDR_TEAM_AGENT": name,
-                                             "HERDR_TEAM_JOURNAL": os.path.join(TEAMS, self.team, "journal.jsonl")})
+            about = {"HERDR_TEAM_AGENT": name, "HERDR_TEAM_JOURNAL": os.path.join(TEAMS, self.team, "journal.jsonl")}
+            script = team_script(self.team, name)
+            if script:  # the user's comments in the window go to the agent through it
+                about.update(HERDR_TEAM=self.team, HERDR_TEAM_SCRIPT=script)
+            problem = open_changes(folders, about)
             return problem and f"{name}: {problem}"
         self.later(f"opening the changes of {name}…", work)
 
@@ -1870,6 +1881,7 @@ def selftest():
             fresh.key("d")
             fresh.busy.join()
             assert len(calls) == 6 and "HERDR_TEAM_AGENT=t-lead" in calls[-1]
+            assert not any(x.startswith("HERDR_TEAM_SCRIPT=") for x in calls[-1])  # an older herdr-team: no way to send comments
             # a message to the picked agent, typed in the bottom line; a paste keeps its newlines and does not send it
             def bottom():
                 return re.split(r"\x1b\[40;1H", v.render(120, 40, time.time()))[1]

@@ -16,6 +16,7 @@
 #        herdr-team --stop-job TEAM JOB          stop a job: its next steps don't start
 #        herdr-team --problems TEAM              serious problems: those that wait for the user and the latest solved ones
 # used by the agents and their hooks:
+#        herdr-team --comments TEAM NAME         the user's comments from the git diff window, on stdin: give them to the agent
 #        herdr-team --serious TEAM NAME "TEXT"   a problem only the user can decide: show it to them; the lead is told too
 #        herdr-team --solved TEAM NAME N ["HOW"] serious problem N is over
 #        herdr-team --done TEAM NAME [--open] [--step JOB] "SUMMARY"   write a finished task to the journal (or SUMMARY on stdin);
@@ -162,7 +163,7 @@ send() {
   $writing || { "$herdr" agent prompt "$2" "$4" </dev/null >/dev/null 2>&1 && return; }
   jq -cn --argjson job "$3" --arg text "$4" '{job: $job, text: $text}' >> "$root/$1/$2.pending.jsonl"
   ! $writing || later "$1" "$2" "$2"
-  echo "\"$2\" can't take a message now (not running, waiting for the user's decision, or the user is writing to it): it gets it when its current turn ends or with the user's message."
+  echo "\"$2\" can't take a message now (it is not running or waits for the user's decision, or the user is writing to it): it gets it when its current turn ends or with the user's message."
 }
 # change_job TEAM JOB FILTER [JQ ARGS]
 change_job() {
@@ -376,6 +377,11 @@ $4"
   esac
   exit 1
   ;;
+--comments)
+  teammate "$2" "$3" || { echo "no agent \"$3\" in team \"$2\"" >&2; exit 1; }
+  send "$2" "$3" null "$(cat)"
+  exit 0
+  ;;
 --journal)
   [ -f "$root/$2/team.tsv" ] || { echo "herdr-team: no such team: $2" >&2; exit 1; }
   [ -s "$root/$2/journal.jsonl" ] || { echo "The journal is empty."; exit 0; }
@@ -493,7 +499,7 @@ $4"
   rm -f "$root/$2/$3.limit.json" # it goes on after a usage limit, by itself or because somebody has written to it
   pending=$root/$2/$3.pending.jsonl
   [ -s "$pending" ] && mv "$pending" "$pending.$$" 2>/dev/null || exit 0
-  echo "Messages that came while the user was writing this one. They are not from the user: handle them too, by the team rules."
+  echo "Messages that came while the user was writing this one. They are not from the user, except comments on your changes: handle them too, by the team rules."
   echo
   jq -rs 'map(.text) | join("\n\n---\n\n")' "$pending.$$"
   rm -f "$pending.$$"
