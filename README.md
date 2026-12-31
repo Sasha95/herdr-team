@@ -108,7 +108,9 @@ Agents write to each other with `herdr agent prompt <name> "[from web] …"`. Th
 
 While you are typing in an agent's pane, nothing is typed into it. A message from another agent waits until you have sent yours: the sender's command pauses for up to five minutes, then it is refused and the sender sends it again later. A job message, or one the agent could not take, comes with your message instead, or by itself once you have deleted your text. Scheduled tasks and reminders wait too, and the `/clear` after a finished task is skipped: the agent keeps its context. herdr-team reads the input box through the team graph, so this needs the graph installed by `./install.sh`.
 
-The same goes for an open question of Claude Code (a choice, a permission, a plan to approve): a message typed there would answer it instead of you. herdr usually reports such an agent as blocked, but not always, so herdr-team looks at the screen too. Messages wait until you have answered.
+A command you have started with `!` counts as your text: a message added to it would run in the shell.
+
+The same goes for an open question of Claude Code (a choice, a permission, a plan to approve): a message typed there would answer it instead of you. herdr usually reports such an agent as blocked, but not always, so herdr-team looks at the screen too. A menu such as `/config` or the transcript (`Ctrl+O`) holds messages as well: whenever the input box is not on the screen, they wait until it is back.
 
 An example with three agents. Agent `web` was given the task "Let users export their data to CSV":
 1. `web` added an Export button and handed out the rest. It asked `worker` for a job that builds the CSV file and said that `api` was waiting for the result. It asked `api` for a `POST /exports` endpoint that starts the job.

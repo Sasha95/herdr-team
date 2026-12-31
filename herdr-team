@@ -130,7 +130,7 @@ still_open() {
   open_problems "$1" "$2" | jq -r --arg cmd "$self --solved $1 $2" '"Serious problem \(.id) of \"\(.agent)\" still waits for the user: \(.text | split("\n")[0])\nWhen it is over: \($cmd) \(.id) \"<how>\""'
 }
 # typing AGENT: nothing may be typed into its pane now, $why says why: "typing", the user has started a message in its input box
-# and it would be added to that; "question", Claude Code asks the user something and it would answer that.
+# and it would be added to that; "question", Claude Code asks the user something or shows a menu, and it would go there.
 # Only the team graph can tell; an older one can't, and then nobody is typing, as before
 typing() {
   why=
@@ -479,7 +479,7 @@ $4"
       waited=$(($(date +%s) - since))
       if [ "$waited" -ge "$limit" ]; then
         jq -n --arg t "$t" --arg s "$waited" --arg why "$why" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
-          permissionDecisionReason: "Not sent: \(if $why == "question" then "\"\($t)\" is waiting for the user\u0027s decision (waited \($s) s), and your message would answer in their place" else "the user is writing to \"\($t)\" in its pane (waited \($s) s), and your message would be added to their text" end). Send it again in a few minutes, the same way."}}'
+          permissionDecisionReason: "Not sent: \(if $why == "question" then "\"\($t)\" is waiting for the user\u0027s decision or has a menu open (waited \($s) s), and your message would go there" else "the user is writing to \"\($t)\" in its pane (waited \($s) s), and your message would be added to their text" end). Send it again in a few minutes, the same way."}}'
         exit 0
       fi
       sleep 2
