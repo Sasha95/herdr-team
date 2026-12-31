@@ -99,6 +99,17 @@ test("a task waits while the user is writing to its agent", () => {
   assert.strictEqual(prompts().length, 1);
 });
 
+test("a task waits while its agent has hit a usage limit", () => {
+  const { dir, prompts, py } = setup("web every 1h Look at the logs\n");
+  const step = (now) => py(`tasks, _ = s.load("app"); s.step("app", tasks, s.read_state("app"), {"web"}, set(), ${now})`);
+  step(1e9);
+  fs.writeFileSync(path.join(dir, "web.limit.json"), JSON.stringify({ ts: 1e9, until: 1e9 + 7200, text: "" }));
+  step(1e9 + 7200);
+  assert.deepStrictEqual(prompts(), []);
+  step(1e9 + 7500); // the limit is over, some minutes ago
+  assert.strictEqual(prompts().length, 1);
+});
+
 test("the background process: a due task waits for a free agent, is given once, and is sent again if it did not go through", async () => {
   const { home, dir, file, env, status, prompts, show } = setup("web daily 00:00 Run npm audit\n");
   status("web", "working");

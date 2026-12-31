@@ -129,10 +129,13 @@ open_problems() {
 still_open() {
   open_problems "$1" "$2" | jq -r --arg cmd "$self --solved $1 $2" '"Serious problem \(.id) of \"\(.agent)\" still waits for the user: \(.text | split("\n")[0])\nWhen it is over: \($cmd) \(.id) \"<how>\""'
 }
-# typing AGENT: the user has started a message in the agent's input box, so what is typed there now would be added to it.
+# typing AGENT: nothing may be typed into its pane now, $why says why: "typing", the user has started a message in its input box
+# and it would be added to that; "question", Claude Code asks the user something and it would answer that.
 # Only the team graph can tell; an older one can't, and then nobody is typing, as before
 typing() {
-  grep -q '^def typed' "$graph" 2>/dev/null && [ "$(python3 "$graph" typing "$1" </dev/null 2>/dev/null)" = typing ]
+  why=
+  grep -q '^def typed' "$graph" 2>/dev/null && why=$(python3 "$graph" typing "$1" </dev/null 2>/dev/null)
+  case $why in typing | question) ;; *) return 1 ;; esac
 }
 # later TEAM NAME TARGET: in the background, what waits for the agent goes into its pane once the user is not writing there,
 # unless it has come with their message by then (--hook-prompt). One at a time per agent, half an hour at most; if Herdr
@@ -361,7 +364,11 @@ $4"
   idle | done)
     [ "$(jq -r '.cleared' "$root/$2/$3.session.json" 2>/dev/null)" != true ] || { echo "its context is clean already" >&2; exit 1; } ;;
   esac
-  ! typing "$3" || { echo "you have started a message in its pane: send it or clear it there first" >&2; exit 1; }
+  if typing "$3"; then
+    [ "$why" = question ] && echo "it is waiting for your decision, answer it first" >&2 ||
+      echo "you have started a message in its pane: send it or clear it there first" >&2
+    exit 1
+  fi
   out=$("$herdr" agent prompt "$3" "[herdr-team] The user is clearing your context. Don't start or continue any work: write down everything you will need to go on with an empty memory. Do it with the last command of this turn, even if nothing is open or rule 7 says to wait: $self --done $2 $3 --open \"<summary>\". Up to fifteen lines: $what_is_open. Then end your turn: the session is cleared right after it." </dev/null 2>&1) && exit 0
   case $out in
   *agent_blocked*) echo "it is waiting for your decision, answer it first" >&2 ;;
@@ -464,15 +471,15 @@ $4"
   ;;
 --hook-send)
   # PreToolUse (Bash): a message of this agent to one the user is writing to waits until the user has sent theirs, or it would
-  # be added to their text. After a while the command is refused: the agent sends it again later
+  # be added to their text; the same while Claude Code asks the user something there, or it would be the answer. After a while the command is refused: the agent sends it again later
   teammate "$2" "$3" || exit 0
   limit=${HERDR_TEAM_TYPING_WAIT:-300} since=$(date +%s) # all its targets together, well within the hook's timeout
   for t in $(jq -r '.tool_input.command // "" | scan("herdr[\"}]*\\s+agent\\s+prompt\\s+[\"'"'"']?([A-Za-z0-9_.:][A-Za-z0-9_.:-]*)") | .[0]' | sort -u); do
     while typing "$t"; do
       waited=$(($(date +%s) - since))
       if [ "$waited" -ge "$limit" ]; then
-        jq -n --arg t "$t" --arg s "$waited" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
-          permissionDecisionReason: "Not sent: the user is writing to \"\($t)\" in its pane (waited \($s) s), and your message would be added to their text. Send it again in a few minutes, the same way."}}'
+        jq -n --arg t "$t" --arg s "$waited" --arg why "$why" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+          permissionDecisionReason: "Not sent: \(if $why == "question" then "\"\($t)\" is waiting for the user\u0027s decision (waited \($s) s), and your message would answer in their place" else "the user is writing to \"\($t)\" in its pane (waited \($s) s), and your message would be added to their text" end). Send it again in a few minutes, the same way."}}'
         exit 0
       fi
       sleep 2
@@ -483,6 +490,7 @@ $4"
 --hook-prompt)
   # UserPromptSubmit: what waited while the user was writing to the agent comes with their message
   teammate "$2" "$3" || exit 0
+  rm -f "$root/$2/$3.limit.json" # it goes on after a usage limit, by itself or because somebody has written to it
   pending=$root/$2/$3.pending.jsonl
   [ -s "$pending" ] && mv "$pending" "$pending.$$" 2>/dev/null || exit 0
   echo "Messages that came while the user was writing this one. They are not from the user: handle them too, by the team rules."
@@ -652,8 +660,9 @@ When something is wrong or unclear, first decide how serious it is. The user see
 - Serious: only the user can decide. Data may be lost or something can't be undone; secrets or access are at risk; it costs money or touches production; an access or a key is needed that only the user has; what the user asked for turns out impossible or has to be changed; or the lead has tried and the team can't solve it. Run $self --serious $label $1 "<what is wrong, what it leads to, what the user has to decide and what you suggest>": the first line has to make sense by itself, it is the notification. Then don't touch what it is about until the user answers. If it can wait and you are not the lead, treat it as medium: the lead may know the answer.
 When it is over, whoever got the user's answer passes it on to those who need it and runs $self --solved $label $1 <number> "<how>". Run --serious also when the user has written to you a minute ago: they may not be looking any more. Only if your question is about what the user has just asked you for, and you ask it back at once, before any work, ask it here without the command.
 
-How to message an agent (Bash command):
+How to message an agent, with the Bash tool only:
   herdr agent prompt <name> "[from $1] <text>"
+Run this and every other herdr and herdr-team command directly in Bash, never through another tool that runs code (such as ctx_execute or ctx_batch): there your message can get into the middle of what the user is typing and is sent together with it, the team graph does not see it, and --done does not clear your session.
 If you wait for an answer (a question, a part you depend on, a task whose result you need), start with "[from $1, reply needed]": the team graph shows whom you wait for. Answers, reports and notices go without it.
 The message may span several lines. It arrives even if the agent is busy: it will read it after its current task. The reply does not come back from this command, it arrives as a separate message; if you can't continue without it, end your turn and tell the user whom you are waiting for. The agent_blocked error means the agent is waiting for the user's decision: wait for it (herdr agent wait <name> --until idle --until done --timeout 600000) and send again.
 EOF
@@ -694,6 +703,7 @@ fi
 
 # start NAME PANE PATH SESSION: Claude Code in the pane, going on with SESSION if there is one
 start() {
+  rm -f "$dir/$1.limit.json"
   # a fresh shell takes a moment before it accepts a command
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     [ "$1" = "$lead" ] && skills=$dir/lead-skills || skills=
@@ -712,11 +722,14 @@ printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
   # reports the teammate's branch and context use to the graph and the sidebar.
   status_line=
   [ -f "$graph" ] && status_line="python3 '$graph' statusline '$label' '$name'"
+  # Claude Code goes on by itself after a usage limit; the graph and the schedule only have to know that the agent stands still
+  limited=
+  grep -q '^def limit_hook' "$graph" 2>/dev/null && limited="python3 '$graph' limited '$label' '$name'"
   leads_team=false
   [ "$name" = "$lead" ] && leads_team=true && lead_skills "$name"
   { printf '%s\n' "$members" | awk -F'\t' -v me="$name" '$1 != me { print $1 }'
     if $leads_team; then printf '%s\n' "$leads" | cut -f2; fi; } | grep . |
-    jq -R . | jq -cs --argjson lead "$leads_team" --arg self "$self" --arg team "$label" --arg me "$name" --arg sl "$status_line" \
+    jq -R . | jq -cs --argjson lead "$leads_team" --arg limited "$limited" --arg self "$self" --arg team "$label" --arg me "$name" --arg sl "$status_line" \
       '{permissions: {allow: ([.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"]
            + ["Bash(\($self) --done \($team) \($me):*)", "Bash(\($self) --journal \($team):*)", "Bash(\($self) --session:*)",
               "Bash(\($self) --serious \($team) \($me):*)", "Bash(\($self) --solved \($team) \($me):*)", "Bash(\($self) --problems \($team))", "Skill(live-check)"]
@@ -728,7 +741,8 @@ printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
           Stop: [{hooks: [{type: "command", async: true, timeout: 60, command: "\($self | @sh) --hook-stop \($team | @sh) \($me | @sh)"}]}],
           PreToolUse: [{matcher: "Bash", hooks: [{type: "command", timeout: 330, command: "\($self | @sh) --hook-send \($team | @sh) \($me | @sh)"}]}],
           UserPromptSubmit: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-prompt \($team | @sh) \($me | @sh)"}]}]}}
-       + if $sl != "" then {statusLine: {type: "command", command: $sl}} else {} end' \
+       + if $sl != "" then {statusLine: {type: "command", command: $sl}} else {} end
+       | if $limited != "" then .hooks.StopFailure = [{matcher: "rate_limit", hooks: [{type: "command", timeout: 10, command: $limited}]}] else . end' \
       > "$dir/$name.settings.json"
   if "$herdr" api snapshot </dev/null | jq -e --arg n "$name" 'any(.result.snapshot.agents[]; .name == $n)' >/dev/null; then
     echo "$name: already running"
