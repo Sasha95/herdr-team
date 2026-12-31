@@ -6,7 +6,7 @@ You can have several teams. The first member in a team file is its lead: only th
 
 When a member finishes a task, it writes a summary to the team journal and its session is cleared, so old context does not eat your limits. You report a bug to the lead: it finds the task in the journal and hands the fix to the agent who did it.
 
-The team graph, to the right of the lead, shows who waits for whom, inside the team and with other teams, and how much each agent has changed. Click an agent and press `d`: its git diff opens in a window over the graph, with the agent's own explanations next to the code. In the herdr sidebar, under each agent, you can see whom it messaged, who messaged it and which subagents it is running right now. Roughly like this:
+The team graph, to the right of the lead, shows who waits for whom, inside the team and with other teams, and how much each agent has changed. Click an agent and press `d`: its git diff opens in a window over the graph, with the agent's own explanations next to the code. Write comments there, and the agent gets them all in one message. In the herdr sidebar, under each agent, you can see whom it messaged, who messaged it and which subagents it is running right now. Roughly like this:
 
 ```
 ● app · web · web
@@ -102,13 +102,18 @@ Each agent gets the team roster and the rules in its system prompt (full text in
 7. A finished task goes to the team journal once the [check](#the-check-of-a-project) of the project has passed, see [Journal and clean sessions](#journal-and-clean-sessions).
 8. Finished work is continued from its journal entry. If that is not enough, or the first fix didn't work, the agent reads the old session instead of guessing.
 9. The lead takes your bug reports, finds the work in the journal and forwards the problem to the agent who did it.
-10. Work that goes from one agent to the next is started by the lead as a job, see [Jobs](#jobs-one-step-after-another).
+10. Work that goes from one agent to the next is started by the lead as a job, see [Jobs](#jobs-one-step-after-another). How to run one is not in the prompt but in a [skill](https://code.claude.com/docs/en/skills), `herdr-team:job`: Claude Code loads its text only when the lead uses it, and only the lead has it.
+11. Before a new task, the lead always writes in a line or two how it understood it, so you see a mistake at once. It looks for answers in the code, the journal and with the members. It asks you only what would be costly to guess wrong: all at once, as many questions as it takes, each with a suggested answer. If there is nothing to ask, it starts without waiting for you.
+
+Before an agent says that a task is done, it also tries it live, see [Live check](#live-check).
 
 Agents write to each other with `herdr agent prompt <name> "[from web] …"`. The message arrives even if the recipient is busy. The `[from X]` prefix tells an agent's message apart from yours. An agent that waits for an answer writes `[from X, reply needed]`: from this the graph knows who waits for whom.
 
 While you are typing in an agent's pane, nothing is typed into it. A message from another agent waits until you have sent yours: the sender's command pauses for up to five minutes, then it is refused and the sender sends it again later. A job message, or one the agent could not take, comes with your message instead, or by itself once you have deleted your text. Scheduled tasks and reminders wait too, and the `/clear` after a finished task is skipped: the agent keeps its context. herdr-team reads the input box through the team graph, so this needs the graph installed by `./install.sh`.
 
-The same goes for an open question of Claude Code (a choice, a permission, a plan to approve): a message typed there would answer it instead of you. herdr usually reports such an agent as blocked, but not always, so herdr-team looks at the screen too. Messages wait until you have answered.
+A command you have started with `!` counts as your text: a message added to it would run in the shell.
+
+The same goes for an open question of Claude Code (a choice, a permission, a plan to approve): a message typed there would answer it instead of you. herdr usually reports such an agent as blocked, but not always, so herdr-team looks at the screen too. A menu such as `/config` or the transcript (`Ctrl+O`) holds messages as well: whenever the input box is not on the screen, they wait until it is back.
 
 An example with three agents. Agent `web` was given the task "Let users export their data to CSV":
 1. `web` added an Export button and handed out the rest. It asked `worker` for a job that builds the CSV file and said that `api` was waiting for the result. It asked `api` for a `POST /exports` endpoint that starts the job.
@@ -116,6 +121,17 @@ An example with three agents. Agent `web` was given the task "Let users export t
 3. `api` added the endpoint and replied to `web`.
 
 Each agent changes only its own project.
+
+### Live check
+
+Tests and a build can pass while the page is broken. So when a change can be seen in the running project, the agent starts the project and tries it the way you would, before it says that the task is done. The result says what it tried and what it could not try.
+
+- **How to start and sign in** is in a skill of the project, `.claude/skills/live-check/SKILL.md`. The agent writes it the first time and tells you, so you can look it over. **What to try** is not in it: the agent works that out from each task.
+- **A project without a sign-in** needs no login, and the agent does not ask about it.
+- **A test login** you give once, to the agent of the project: "the test login is …, the password is …". It keeps them in `test-login.local` in the project folder, adds that file to `.gitignore` and uses it from then on. The skill names only the file. The password is stored there as plain text and stays in the conversation where you typed it, so give only a test account, never a real one.
+- It checks only a local or test environment, never production. Trying a page needs a browser the agent can use, such as Playwright in the project or Claude in Chrome. Without one it says that the page was not checked live.
+
+This is a rule for the agent. The script does not enforce it, unlike the [check of a job step](#jobs-one-step-after-another).
 
 ### Jobs: one step after another
 
@@ -282,15 +298,18 @@ In auto mode Claude Code also looks at who asks for something risky. In testing,
 
 ### Files and restarting
 
-The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the permissions and hooks in `<name>.settings.json` next to it, the journal in `journal.jsonl`, when each scheduled task was last given in `schedule.json`, and the team roster in `team.tsv` (other teams learn about this team from it). The team name is the team file name without `.txt`. The message log for the graph is `~/.local/state/herdr-agent-graph/team-<team>.jsonl`.
+The rules are in `~/.local/state/herdr-team/<team>/<name>.md`, the skills of the lead in `lead-skills/` next to it, the permissions and hooks in `<name>.settings.json` next to it, the journal in `journal.jsonl`, when each scheduled task was last given in `schedule.json`, and the team roster in `team.tsv` (other teams learn about this team from it). The team name is the team file name without `.txt`. The message log for the graph is `~/.local/state/herdr-agent-graph/team-<team>.jsonl`.
 
 To restart an agent and keep its conversation, exit it (`/exit`) and run in the same pane:
 
 ```bash
 herdr agent start web --kind claude --pane "$HERDR_PANE_ID" -- --name web --resume <id> \
   --append-system-prompt-file ~/.local/state/herdr-team/app/web.md \
-  --settings ~/.local/state/herdr-team/app/web.settings.json
+  --settings ~/.local/state/herdr-team/app/web.settings.json \
+  --plugin-dir ~/.local/state/herdr-team/app/lead-skills
 ```
+
+The last line is only for the lead: without it the lead has no skill for jobs.
 
 Without `--settings` the permissions are lost and the session is no longer cleared. Without the rules file, the agent forgets the rules after context compaction.
 
@@ -415,6 +434,7 @@ The window opens over the graph and shows the diff in Hunk: the files on the lef
 
 - It shows the folder the agent works in. There are two views, and the bottom row says which one is open: what is not committed yet, and what the branch has added to the main one up to its last commit, that is what a pull request will contain. `Ctrl+T` or a click on the bottom row switches between them. The window opens with the uncommitted changes; if there are none, with the commits of the branch, which Hunk lists at the top.
 - What the agent wrote in the journal about these changes stands next to the code: the lines about files at those files, the rest at the first change.
+- **Your comments.** Press `c` on a line, write, `Ctrl+S` saves the comment next to the code (`Esc` drops it; `E` edits, `D` deletes a saved one). When you close the window, the bottom row asks what to do with them: `Enter` sends them all to the agent in one message, with the file, the line and the code of each, `x` closes without sending, any other key goes back to the diff. If the agent can't take a message at that moment, for example because you have text in its input box, it gets the comments later. After you have switched the view the comments made before still show and are sent too, but can't be changed any more. This too needs a Hunk with the `--extension` option.
 - Hunk gets the theme set in herdr (`[theme]` in `config.toml`), light or dark with `auto_switch`, and herdr's background. Without `[theme]` Hunk keeps its own look, the same as in a pane. Your own colors from `[theme.custom]` are not passed on.
 - The window opens at the file and hunk where you closed it, separately for each folder and view. This needs a version of Hunk that has the `--extension` option; an older one starts at the top.
 - The diff is a snapshot: switch the view or open the window again to see newer changes. Hunk runs without `--watch` and without its background process, so nothing stays in memory after the window is closed.

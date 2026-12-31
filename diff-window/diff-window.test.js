@@ -158,6 +158,81 @@ test("what the agent wrote in the journal stands next to its changes", () => {
   notes();
 });
 
+test("the user's comments go to the agent when the window closes", async () => {
+  const { dir, repo, git, hunk, run } = setup();
+  const write = (name, text) => fs.writeFileSync(path.join(repo, name), text);
+  write("a.ts", "1\n2\n3\n");
+  git("add", ".");
+  git("commit", "-qm", "one");
+  write("a.ts", "1\ntwo\nthree\n");
+  // the extension writes them down, as Hunk's events come
+  const file = path.join(dir, "comments.json");
+  process.env.HERDR_TEAM_COMMENTS = file;
+  const { default: extension } = await import("./comments.mjs");
+  const on = {};
+  extension({ on: (event, handler) => (on[event] = handler) });
+  const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  const note = (id, side, line, body, more) => ({ note: { id, filePath: "a.ts", side, line, body, draft: false, ...more } });
+  on.command_executed({ commandId: "hunk.review.nextHunk" });
+  assert.ok(!fs.existsSync(file));
+  on.command_executed({ commandId: "hunk.review.startNote" });
+  const first = read().writing;
+  on.command_executed({ commandId: "hunk.review.startNote" }); // the window has closed the first one with Esc
+  assert.ok(first && read().writing > first);
+  on.note_created(note("1", "new", 2, "Why $two?", { newRange: [2, 3] }));
+  on.note_created(note("2", "old", 2, "was better"));
+  on.note_edited(note("2", "old", 2, "", { draft: true }));
+  assert.ok(read().writing);
+  on.note_edited(note("2", "old", 2, "was \"better\""));
+  on.note_created(note("3", "new", 1, "a mistake"));
+  on.note_changed({ kind: "removed", note: { id: "3" } });
+  delete process.env.HERDR_TEAM_COMMENTS;
+  const saved = read();
+  assert.deepStrictEqual(saved, {
+    writing: 0,
+    comments: [
+      { path: "a.ts", side: "new", line: 2, range: [2, 3], text: "Why $two?" },
+      { path: "a.ts", side: "old", line: 2, range: [2, 2], text: 'was "better"' },
+    ],
+  });
+
+  // the window: a fake hunk that "saves" these
+  const script = path.join(dir, "herdr-team"), sent = path.join(dir, "sent");
+  fs.writeFileSync(script, `#!/bin/sh\n{ echo "$*"; cat; } > '${sent}'\ncat '${dir}/says' 2>/dev/null || true\n`, { mode: 0o755 });
+  const env = { HERDR_TEAM_SCRIPT: script, HERDR_TEAM: "app", HERDR_TEAM_AGENT: "api", HUNK_HELP: "--extension <path>" };
+  const show = (input, more) => {
+    fs.rmSync(sent, { force: true });
+    const seen = run(input, { env: { ...env, ...more } });
+    assert.match(seen, /^closed/);
+    return [seen, fs.existsSync(sent) && fs.readFileSync(sent, "utf8")];
+  };
+  const save = `cp '${file}' "$HERDR_TEAM_COMMENTS"`;
+  hunk(`${save}; sleep 20`);
+  const [seen, message] = show(["\x1b", "\r"]);
+  assert.match(seen, /--extension \S+comments\.mjs[^]*2 comments for api: Esc to send[^]*Enter - send 2 comments to api/);
+  assert.match(message, /^--comments app api\n\[herdr-team\] The user has looked at your changes/);
+  assert.ok(message.endsWith('\n\n1. a.ts:2-3\n> two\n> three\nWhy $two?\n\n2. a.ts:2 (removed)\n> 2\nwas "better"'), message);
+  assert.strictEqual(show(["\x1b", "ч"])[1], false); // x in a Russian layout: not sent
+  const [back, late] = show(["\x1b", "j", "\x1b", "\r"]); // another key: the diff stays open
+  assert.strictEqual(back.match(/args: diff/g).length, 1);
+  assert.strictEqual(late, message);
+  // Hunk has quit on q: the same question; back opens it again with the comments
+  hunk(`${save}; exit 0`);
+  assert.strictEqual(show(["\r"])[1], message);
+  assert.match(show(["b", "x"])[0], /args: diff[^]*--agent-context \S+notes\.json/);
+  // what herdr-team says, for example that the agent can't take them now
+  hunk(`${save}; sleep 20`);
+  fs.writeFileSync(path.join(dir, "says"), "it gets it later\n");
+  assert.match(show(["\x1b", "\r", " "])[0], /it gets it later[^]*Any key closes/);
+  // while a comment is being written Esc is for Hunk; nobody to send to: as before
+  fs.writeFileSync(file, JSON.stringify({ writing: 1, comments: [] }));
+  hunk(`${save}; stty raw -echo; dd bs=1 count=1 2>/dev/null | od -An -c; sleep 20`);
+  assert.match(show(["\x1b", "\x1b"])[0], /Ctrl\+S saves the comment[^]*033[^]*c - comment for api/);
+  assert.doesNotMatch(run("\x1b", { env: { HUNK_HELP: "--extension <path>" } }), /comment/);
+  assert.doesNotMatch(show(["\x1b"], { HUNK_HELP: "an older Hunk" })[0], /comment/);
+  assert.doesNotMatch(show(["\x1b"], { HERDR_TEAM_DIFF: "sleep 20" })[0], /comment/);
+});
+
 test("the window opens again at the file and hunk where it was closed", async () => {
   process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "diff-window-"));
   const { default: extension } = await import("./remember-place.mjs");

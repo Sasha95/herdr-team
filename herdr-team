@@ -16,6 +16,7 @@
 #        herdr-team --stop-job TEAM JOB          stop a job: its next steps don't start
 #        herdr-team --problems TEAM              serious problems: those that wait for the user and the latest solved ones
 # used by the agents and their hooks:
+#        herdr-team --comments TEAM NAME         the user's comments from the git diff window, on stdin: give them to the agent
 #        herdr-team --serious TEAM NAME "TEXT"   a problem only the user can decide: show it to them; the lead is told too
 #        herdr-team --solved TEAM NAME N ["HOW"] serious problem N is over
 #        herdr-team --done TEAM NAME [--open] [--step JOB] [--unchecked "WHY"] "SUMMARY"
@@ -142,7 +143,7 @@ still_open() {
   open_problems "$1" "$2" | jq -r --arg cmd "$self --solved $1 $2" '"Serious problem \(.id) of \"\(.agent)\" still waits for the user: \(.text | split("\n")[0])\nWhen it is over: \($cmd) \(.id) \"<how>\""'
 }
 # typing AGENT: nothing may be typed into its pane now, $why says why: "typing", the user has started a message in its input box
-# and it would be added to that; "question", Claude Code asks the user something and it would answer that.
+# and it would be added to that; "question", Claude Code asks the user something or shows a menu, and it would go there.
 # Only the team graph can tell; an older one can't, and then nobody is typing, as before
 typing() {
   why=
@@ -174,7 +175,7 @@ send() {
   $writing || { "$herdr" agent prompt "$2" "$4" </dev/null >/dev/null 2>&1 && return; }
   jq -cn --argjson job "$3" --arg text "$4" '{job: $job, text: $text}' >> "$root/$1/$2.pending.jsonl"
   ! $writing || later "$1" "$2" "$2"
-  echo "\"$2\" can't take a message now (not running, waiting for the user's decision, or the user is writing to it): it gets it when its current turn ends or with the user's message."
+  echo "\"$2\" can't take a message now (it is not running or waits for the user's decision, or the user is writing to it): it gets it when its current turn ends or with the user's message."
 }
 # stuck TEAM NAME JOB WHAT [ADVICE]: tell the lead that NAME does not get on by itself. JOB: the one it holds up, else empty
 stuck() {
@@ -439,6 +440,11 @@ If that has to be fixed, hand it out as a task of its own."
   esac
   exit 1
   ;;
+--comments)
+  teammate "$2" "$3" || { echo "no agent \"$3\" in team \"$2\"" >&2; exit 1; }
+  send "$2" "$3" null "$(cat)"
+  exit 0
+  ;;
 --journal)
   [ -f "$root/$2/team.tsv" ] || { echo "herdr-team: no such team: $2" >&2; exit 1; }
   [ -s "$root/$2/journal.jsonl" ] || { echo "The journal is empty."; exit 0; }
@@ -559,7 +565,7 @@ If that has to be fixed, hand it out as a task of its own."
       waited=$(($(date +%s) - since))
       if [ "$waited" -ge "$limit" ]; then
         jq -n --arg t "$t" --arg s "$waited" --arg why "$why" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
-          permissionDecisionReason: "Not sent: \(if $why == "question" then "\"\($t)\" is waiting for the user\u0027s decision (waited \($s) s), and your message would answer in their place" else "the user is writing to \"\($t)\" in its pane (waited \($s) s), and your message would be added to their text" end). Send it again in a few minutes, the same way."}}'
+          permissionDecisionReason: "Not sent: \(if $why == "question" then "\"\($t)\" is waiting for the user\u0027s decision or has a menu open (waited \($s) s), and your message would go there" else "the user is writing to \"\($t)\" in its pane (waited \($s) s), and your message would be added to their text" end). Send it again in a few minutes, the same way."}}'
         exit 0
       fi
       sleep 2
@@ -579,7 +585,7 @@ If that has to be fixed, hand it out as a task of its own."
   esac > "$root/$2/$3.turn"
   pending=$root/$2/$3.pending.jsonl
   [ -s "$pending" ] && mv "$pending" "$pending.$$" 2>/dev/null || exit 0
-  echo "Messages that came while nothing could be typed here. They are not from the user: handle them too, by the team rules."
+  echo "Messages that came while nothing could be typed here. They are not from the user, except comments on your changes: handle them too, by the team rules."
   echo
   jq -rs 'map(.text) | join("\n\n---\n\n")' "$pending.$$"
   rm -f "$pending.$$"
@@ -798,9 +804,19 @@ EOF
   if [ "$1" = "$lead" ]; then
     cat <<EOF
 9. The user reports bugs and inaccuracies to you. First find the work in the journal, then forward the problem to the agent who did it: the user's words verbatim, the journal entry with its session id and the files to start with. If several agents took part, decide by their entries whose part it is. If the agent could not fix it, have it read the old session (rule 8) before the next attempt. When it is fixed, tell the user in brief.
-10. When a task needs several agents one after another, each building on the result of the one before, don't pass it along by messages: start a job with all its steps in order: $self --job $label $1 "<what the user asked for>" <name> "<task>" <name> "<task>" ... Each task says all its agent needs to know except the earlier results, which are added by themselves. When an agent finishes its step, the check of its project (tests, build) runs by itself; if it fails, the agent fixes the problem first. When it passes, you get a report and the next agent starts at once. The user doesn't check the steps, only the final result: the last step is yours, a check of the whole job. If an agent is stuck (you are told when its check has failed three times) or did the wrong thing, help it; if the team can't get it going, it is a serious problem (see below); if the plan itself is wrong, stop the job ($self --stop-job $label <job>) and start a new one. Jobs and where they are: $self --jobs $label. Parts that don't depend on each other go out as ordinary messages, at the same time.
+10. When a task needs several agents one after another, each building on the result of the one before, don't pass it along by messages: start a job. Before you start, stop or repair a job, use the skill herdr-team:job, it says how. Jobs and where they are: $self --jobs $label. Parts that don't depend on each other go out as ordinary messages, at the same time.
+11. Before you do or hand out a new task from the user, make sure you know what they want, and always tell them in a line or two how you understood it, so that they see a mistake at once. First look for the answers yourself: the task, the code of the projects it touches, the journal, the teammates. Then put into words what the user will see when it is done and how you will check it. Where you can't, or where two different results fit, there is a question. Ask the user only when a wrong guess would mean redoing a noticeable part of the work; decide the rest yourself and name your choices in the final result. Ask everything at once, here in the message that says how you understood the task, before any work: as many questions as it takes, each with the answer you suggest, so that a plain "yes" is enough. Hand out nothing that depends on the answers until they come. With no questions, start right after that line, without waiting for a reply. A bug report (rule 9) and a scheduled task are not new tasks: just start.
 EOF
   fi
+  cat <<EOF
+
+Check your work live. Tests and a build miss a lot, so before you say that a task or a job step is done, and the change can be seen in the running project (a page, an endpoint, a command), run the project and try it the way a user would:
+- How to start the project and sign in is in its skill live-check, the file .claude/skills/live-check/SKILL.md in the project folder. If there is none, find out how, do it once, and write the skill: a front matter with name and description, how to start and stop the project, the address, how to sign in if it has a sign-in, what to open to see that it runs. No list of scenarios there: what to try you work out from the task each time, what was asked for and what is next to it that could break. Correct the skill when it is out of date. Say in your result that you wrote or changed it, so that the user can look it over.
+- A project without a sign-in needs no login: skip the next point and don't ask about it.
+- The user gives you a test login once. Keep it in the file test-login.local in the project folder, readable only by the user (chmod 600), and use it every time without asking again. Before you write it, add it to .gitignore and see that "git check-ignore test-login.local" finds it. The skill names only the file. Never put the password anywhere else: not in the skill, code, commits, the journal or messages to agents. If you get a login for another agent's project, write it to that file there yourself, the one exception to rule 3, and tell the agent only that it is there.
+- Only the local or a test environment and a test account, never production: no real payments, no messages to real people. Stop what you started.
+- In the result say what you tried and what you saw. If something could not be tried (no login, no browser tools), don't wait: finish the rest and say plainly what is not checked live and what you need for it.
+EOF
   if [ "$1" = "$lead" ]; then middle="It is yours to decide, also when a teammate brings it to you: answer with a decision or a next attempt, have another agent help, look into it yourself. Tell the user about it in the final result."
   else middle="Write to the lead \"$lead\" (\"[from $1, reply needed]\"): what is wrong, what you have tried, what you suggest; go on when the answer comes."; fi
   cat <<EOF
@@ -832,6 +848,32 @@ The message may span several lines. It arrives even if the agent is busy: it wil
 EOF
 }
 
+# lead_skills NAME: what the lead needs only now and then, as a Claude Code plugin that only the lead loads (--plugin-dir).
+# The rules say when to use a skill, the skill says how.
+lead_skills() {
+  mkdir -p "$dir/lead-skills/.claude-plugin" "$dir/lead-skills/skills/job"
+  echo '{"name": "herdr-team", "version": "1.0.0", "description": "Skills of the lead of a Herdr agent team"}' > "$dir/lead-skills/.claude-plugin/plugin.json"
+  cat > "$dir/lead-skills/skills/job/SKILL.md" <<EOF
+---
+name: job
+description: How to start, repair and stop a job, a chain of steps in the Herdr agent team. Use it when a task needs several agents one after another, each building on the result of the one before, and when a step of a job is stuck or went wrong.
+---
+Start a job with all its steps in order:
+
+  $self --job $label $1 "<what the user asked for>" <name> "<task>" <name> "<task>" ...
+
+- Each task says all its agent needs to know except the earlier results, which are added by themselves.
+- When an agent finishes its step, the check of its project (tests, build) runs by itself; if it fails, the agent fixes the problem first. When it passes, you get a report and the next agent starts at once.
+- The user doesn't check the steps, only the final result: the last step is yours, a check of the whole job.
+
+If something goes wrong:
+
+- An agent is stuck (you are told when its check has failed three times) or did the wrong thing: help it. If the team can't get it going, it is a serious problem by your team rules.
+- The plan itself is wrong: stop the job and start a new one: $self --stop-job $label <job>
+- Jobs and where they are: $self --jobs $label
+EOF
+}
+
 # without a file the user goes to the lead, in this terminal unless it is in Herdr already
 here=false attach=false
 if [ $# -eq 0 ]; then
@@ -844,8 +886,9 @@ start() {
   rm -f "$dir/$1.limit.json"
   # a fresh shell takes a moment before it accepts a command
   for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$1" = "$lead" ] && skills=$dir/lead-skills || skills=
     out=$("$herdr" agent start "$1" --kind claude --pane "$2" -- --name "$1" ${4:+--resume "$4"} \
-      --append-system-prompt-file "$dir/$1.md" --settings "$dir/$1.settings.json" </dev/null 2>&1)
+      --append-system-prompt-file "$dir/$1.md" --settings "$dir/$1.settings.json" ${skills:+--plugin-dir "$skills"} </dev/null 2>&1)
     case $out in *agent_pane_busy*) sleep 1 ;; *) break ;; esac
   done
   echo "$1: $(printf '%s' "$out" | jq -r '.result.type // .error.message' 2>/dev/null) ($2, $3)"
@@ -861,14 +904,14 @@ printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
   status_line=
   [ -f "$graph" ] && status_line="python3 '$graph' statusline '$label' '$name'"
   leads_team=false
-  [ "$name" = "$lead" ] && leads_team=true
+  [ "$name" = "$lead" ] && leads_team=true && lead_skills "$name"
   { printf '%s\n' "$members" | awk -F'\t' -v me="$name" '$1 != me { print $1 }'
     if $leads_team; then printf '%s\n' "$leads" | cut -f2; fi; } | grep . |
     jq -R . | jq -cs --argjson lead "$leads_team" --arg self "$self" --arg team "$label" --arg me "$name" --arg sl "$status_line" \
       '{permissions: {allow: ([.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"]
            + ["Bash(\($self) --done \($team) \($me):*)", "Bash(\($self) --journal \($team):*)", "Bash(\($self) --session:*)",
-              "Bash(\($self) --serious \($team) \($me):*)", "Bash(\($self) --solved \($team) \($me):*)", "Bash(\($self) --problems \($team))"]
-           + if $lead then ["Bash(\($self) --teams)", "Bash(\($self) --job \($team) \($me):*)", "Bash(\($self) --jobs \($team))", "Bash(\($self) --stop-job \($team):*)"] else [] end)},
+              "Bash(\($self) --serious \($team) \($me):*)", "Bash(\($self) --solved \($team) \($me):*)", "Bash(\($self) --problems \($team))", "Skill(live-check)"]
+           + if $lead then ["Bash(\($self) --teams)", "Bash(\($self) --job \($team) \($me):*)", "Bash(\($self) --jobs \($team))", "Bash(\($self) --stop-job \($team):*)", "Skill(herdr-team:job)"] else [] end)},
         hooks: {
           SessionStart: [{matcher: "startup|clear", hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-start \($team | @sh) \($me | @sh)"}]}],
           PreCompact: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-compact \($team | @sh) \($me | @sh)"}]}],

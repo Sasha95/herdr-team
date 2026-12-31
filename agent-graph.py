@@ -9,7 +9,7 @@
   agent-graph.py statusline [TEAM NAME]  Claude Code statusLine of a teammate: branch and context use -> state file,
                                      sidebar tokens $branch and $ctx, and the status line itself
   agent-graph.py typing AGENT        what would go wrong if something was typed into its pane now: "typing", the user has
-                                     started a message there; "question", Claude Code asks the user something; else "free"
+                                     started a message there; "question", Claude Code asks the user something or a menu is open; else "free"
   agent-graph.py waits TEAM NAME     the agents whose answer it waits for, one per line
   agent-graph.py limited TEAM NAME   Claude Code StopFailure JSON of a teammate on stdin -> <team>/<agent>.limit.json, if it is
                                      the usage limit that has ended its turn
@@ -388,14 +388,22 @@ def said(done):
 SGR = re.compile(r"\x1b\[([0-9;]*)m")
 
 
+def input_box(plain):
+    """Where Claude Code's input box starts on the screen: the last line right under a rule that starts with ❯, or with ! in
+    shell mode; in a very low pane the rule above it is cut off. None if something else is shown there."""
+    rule = lambda i: plain[i].strip().startswith("─")
+    return next((i for i in range(len(plain) - 1, -1, -1)
+                 if plain[i][:1] in ("❯", "!") and (rule(i - 1) if i else rule(1) if plain[1:] else False)), None)
+
+
 def typed(screen):
     """What the user has typed in Claude Code's input box, from the pane with its colours (herdr agent read --format ansi).
-    The box is the line that starts with ❯ right under a rule; dim or grey text in it is a hint, not the user's, and so is
-    the letter right before it that the cursor stands on (inverse)."""
+    Dim or grey text in it is a hint, not the user's, and so is the letter right before it that the cursor stands on (inverse).
+    In shell mode the ! counts too: whatever is added runs as a command."""
     lines = [line.rstrip("\r") for line in screen.split("\n")]
     plain = [SGR.sub("", line) for line in lines]
     rule = lambda i: plain[i].strip().startswith("─")
-    box = next((i for i in range(len(lines) - 1, 0, -1) if plain[i].startswith("❯") and rule(i - 1)), None)
+    box = input_box(plain)
     if box is None:
         return ""
     text, dim, grey, cursor = [], False, False, False
@@ -436,33 +444,36 @@ def shade(codes, dim, grey):
     return dim, grey
 
 
-CHOICE = re.compile(r"^[\s│]*❯\s*\d+\.\s")
 HINT = re.compile(r"(?:^|·)[\s│]*(?:esc to cancel|tab to amend|enter to (?:select|confirm)\b[^·]*)\s*(?:·|$)", re.I)
 
 
 def asking(screen):
-    """Does Claude Code show a question instead of its input box: a choice, a permission, a plan? The Enter after a message
-    would answer it. Herdr mostly knows ("blocked"), but it can call such an agent idle."""
+    """Does Claude Code show something else instead of its input box: a question, a permission, a plan, a menu such as
+    /config? A message would go there, and the Enter after it would answer or change something. Herdr knows most questions
+    ("blocked"), but not all, and calls an agent with an open menu idle."""
     lines = [SGR.sub("", line).rstrip() for line in screen.split("\n")]
-    rule = lambda i: lines[i].strip().startswith("─")
-    box = next((i for i in range(len(lines) - 1, 0, -1) if lines[i].startswith("❯") and rule(i - 1)), None)
-    if box is not None:  # the input box, unless it is the last choice of a question, which has a rule above it too
-        end = next((i for i in range(box + 1, len(lines)) if rule(i)), len(lines))
-        return any(HINT.search(line) for line in lines[box + 1:end])
-    return any(CHOICE.match(line) or HINT.search(line) for line in [line for line in lines if line.strip()][-15:])
+    box = input_box(lines)
+    if box is None:
+        return any(lines)  # nothing at all: the screen could not be read
+    # it is the input box, unless it is the last choice of a question, which has a rule above it too
+    end = next((i for i in range(box + 1, len(lines)) if lines[i].strip().startswith("─")), len(lines))
+    return any(HINT.search(line) for line in lines[box + 1:end]) or any(line.strip().startswith("search prompts:") for line in lines[end:])
 
 
 def taken(agent):
     """Why nothing may be typed into the agent's pane now: "typing", the user has started a message in its input box and it
-    would be added to that; "question", it would answer what Claude Code asks the user. None if it may."""
-    try:
-        done = subprocess.run([HERDR, "agent", "read", agent, "--source", "visible", "--format", "ansi"],
-                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if done.returncode != 0:
-        return None
-    return "question" if asking(done.stdout) else "typing" if typed(done.stdout) else None
+    would be added to that; "question", it would go to a question or a menu that is open instead. None if it may."""
+    def read(*source):
+        try:
+            done = subprocess.run([HERDR, "agent", "read", agent, *source], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return done.stdout if done.returncode == 0 else ""
+    # not "visible": the user may have scrolled up. "detection" is the screen without that, but it has no colours
+    if asking(read("--source", "detection")):
+        return "question"
+    return "typing" if typed(read("--source", "recent", "--lines", "100", "--format", "ansi")) else None
 
 
 def tell(*command):
@@ -480,15 +491,23 @@ def tell(*command):
     return None if done.returncode == 0 else said(done) or "Herdr could not do it"
 
 
+def team_script(team, name):
+    """Where herdr-team is: the agent's own hooks call it. None if the team was started by an older version."""
+    try:
+        with open(os.path.join(TEAMS, team, f"{name}.settings.json"), encoding="utf-8") as f:
+            return shlex.split(json.load(f)["hooks"]["Stop"][0]["hooks"][0]["command"])[0]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
 def ask_to_clear(team, name):
     """herdr-team --clear: the agent writes down what is open, then its session is cleared. Returns what went wrong."""
-    try:  # where herdr-team is: the agent's own hooks call it
-        with open(os.path.join(TEAMS, team, f"{name}.settings.json"), encoding="utf-8") as f:
-            script = shlex.split(json.load(f)["hooks"]["Stop"][0]["hooks"][0]["command"])[0]
-        done = subprocess.run([script, "--clear", team, name], capture_output=True, text=True, timeout=30)
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
+    script = team_script(team, name)
+    if not script:
         return "run herdr-team again: this team was started by an older version"
-    except subprocess.SubprocessError as e:
+    try:
+        done = subprocess.run([script, "--clear", team, name], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
         return str(e)
     return None if done.returncode == 0 else said(done) or "herdr-team could not do it"
 
@@ -987,8 +1006,11 @@ class View:
         folders = [f for f in folders if f]
 
         def work():
-            problem = open_changes(folders, {"HERDR_TEAM_AGENT": name,
-                                             "HERDR_TEAM_JOURNAL": os.path.join(TEAMS, self.team, "journal.jsonl")})
+            about = {"HERDR_TEAM_AGENT": name, "HERDR_TEAM_JOURNAL": os.path.join(TEAMS, self.team, "journal.jsonl")}
+            script = team_script(self.team, name)
+            if script:  # the user's comments in the window go to the agent through it
+                about.update(HERDR_TEAM=self.team, HERDR_TEAM_SCRIPT=script)
+            problem = open_changes(folders, about)
             return problem and f"{name}: {problem}"
         self.later(f"opening the changes of {name}…", work)
 
@@ -1645,13 +1667,19 @@ def selftest():
     assert typed(box("❯ two\n  lines")) == "two\n  lines"
     assert typed(box("❯ yes \x1b[38;2;168;168;168mand a hint\x1b[0m")) == "yes"
     assert typed(box("❯ \x1b[48;2;2;2;2mon a background\x1b[0m")) == "on a background"
+    assert typed(box("! ")) == "!" and typed(box("! git push")) == "! git push"  # shell mode: a message would run as a command
+    assert typed("\n".join(["❯ low pane", rule, "  web"])) == "low pane" and typed("❯ a line of the chat\nDone.") == ""
     assert typed(" \x1b[0m\x1b[38;2;177;185;249m❯ No, exit\x1b[0m\n   Yes, I trust this folder") == ""  # a menu, not the box
     # a question of Claude Code instead of the box: nothing may be typed there
     menu = " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\n"
     last = "\n".join(["  3. Something else", "─" * 20, "❯ 4. Chat about this", "", "Enter to select · ↑/↓ to navigate · Esc to cancel", "─" * 20])
     wait = "\n".join(["─" * 20, "❯ ", "─" * 20, "Usage limit reached · limit resets 3:45pm", "Continuing automatically at 3:45pm · esc to cancel"])
     assert asking(menu) and asking(last) and asking("Ready to submit?\n\n❯ 1. Submit answers\n  2. Cancel\n")
-    assert not any(asking(s) for s in (wait, "", box("❯ "), box("❯ 1. my own list\n  2. two"), menu + box("❯ "), "1. a list\n2. of the agent"))
+    # a menu, the prompt search, any screen without the box
+    settings = "\n".join(["─" * 20, "  Settings  Status  Config  Usage", "", "    Time format      auto ›", "", "  ↓ to navigate · esc to go back"])
+    assert asking(settings) and asking(box("❯ ") + "\n  search prompts:   ⏵⏵ auto mode on") and asking("Trust this folder?")
+    low = "\n".join(["❯", "─" * 20, "  web"])
+    assert not any(asking(s) for s in (wait, "", "\n\n", low, box("❯ "), box("! ls"), box("❯ 1. my own list\n  2. two"), menu + box("❯ ")))
     text = 'The page says "sum of it", but it\'s (maybe) wrong; which one?\n\nEOF is not the end\n$x & `y`'
     for end, rest in (("'EOF'", ""), ('"EOF"', ""), ("EOF", " "), ("-'EOF'", "")):
         long = f'cd /x && herdr agent prompt a "$(cat <<{end}{rest}\n[from b, reply needed] {text}\nEOF\n)" && ls'
@@ -1880,6 +1908,7 @@ def selftest():
             fresh.key("d")
             fresh.busy.join()
             assert len(calls) == 6 and "HERDR_TEAM_AGENT=t-lead" in calls[-1]
+            assert not any(x.startswith("HERDR_TEAM_SCRIPT=") for x in calls[-1])  # an older herdr-team: no way to send comments
             # a message to the picked agent, typed in the bottom line; a paste keeps its newlines and does not send it
             def bottom():
                 return re.split(r"\x1b\[40;1H", v.render(120, 40, time.time()))[1]

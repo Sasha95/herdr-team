@@ -72,8 +72,8 @@ const lines = (out) => out.trim().split("\n").sort();
 const app = "# name path role\nweb  ~/web   Next.js frontend: pages,  components\n\napi  ~/api   Node.js API\nworker ~/worker Background jobs\n";
 const may = (...names) => names.flatMap((n) => [`Bash(herdr agent prompt ${n}:*)`, `Bash(herdr agent wait ${n}:*)`]);
 const own = (team, name) => [`Bash(${self} --done ${team} ${name}:*)`, `Bash(${self} --journal ${team}:*)`, `Bash(${self} --session:*)`,
-  `Bash(${self} --serious ${team} ${name}:*)`, `Bash(${self} --solved ${team} ${name}:*)`, `Bash(${self} --problems ${team})`];
-const leads = (team, name) => [`Bash(${self} --teams)`, `Bash(${self} --job ${team} ${name}:*)`, `Bash(${self} --jobs ${team})`, `Bash(${self} --stop-job ${team}:*)`];
+  `Bash(${self} --serious ${team} ${name}:*)`, `Bash(${self} --solved ${team} ${name}:*)`, `Bash(${self} --problems ${team})`, "Skill(live-check)"];
+const leads = (team, name) => [`Bash(${self} --teams)`, `Bash(${self} --job ${team} ${name}:*)`, `Bash(${self} --jobs ${team})`, `Bash(${self} --stop-job ${team}:*)`, "Skill(herdr-team:job)"];
 
 test("starts missing teammates with team rules, leaves running ones alone, opens the graph by the lead", () => {
   const { home, run, teamFile, state, read, allow } = setup();
@@ -88,7 +88,8 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   // the agents start at the same time, so only the order of the other calls is fixed
   const calls = fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n");
   const starts = calls.filter((c) => c.startsWith("agent start"));
-  assert.deepStrictEqual([...new Set(starts)].sort(), [start("web", "w1:p1"), start("worker", "w1:p2")]);
+  // only the lead gets the lead's skills
+  assert.deepStrictEqual([...new Set(starts)].sort(), [`${start("web", "w1:p1")} --plugin-dir ${rules}/lead-skills`, start("worker", "w1:p2")]);
   assert.ok(starts.length > 2); // one found its shell busy and was repeated
   assert.deepStrictEqual(calls.filter((c) => !c.startsWith("agent start")), [
     "api snapshot",
@@ -139,7 +140,19 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   assert.ok(web.includes(`\nOther Herdr teams (fresh list: ${self} --teams):\nnone yet\n`));
   assert.match(web, new RegExp(`with a timeout of 600000: ${self} --done app web "<summary>"\\. It first runs the check of your project[^\n]* Your own session is not cleared after it\\.`));
   assert.ok(web.includes("\n9. The user reports bugs and inaccuracies to you."));
+  // the rule says when to start a job, the skill says how
+  assert.ok(web.includes("\n10. When a task needs several agents one after another") && web.includes("use the skill herdr-team:job"));
+  assert.ok(!web.includes("--job app web"));
+  assert.strictEqual(JSON.parse(read("app", "lead-skills/.claude-plugin/plugin.json")).name, "herdr-team");
+  const skill = read("app", "lead-skills/skills/job/SKILL.md");
+  assert.match(skill, /^---\nname: job\ndescription: .+\n---\n/);
+  assert.ok(skill.includes(`${self} --job app web "<what the user asked for>" <name> "<task>"`) && skill.includes(`${self} --stop-job app <job>`));
   const worker = read("app", "worker.md");
+  assert.ok(!worker.includes("herdr-team:job"));
+  // everyone checks live, and a test password stays out of git
+  for (const rules of [web, worker]) assert.match(rules, /skills\/live-check\/SKILL\.md[^]*without a sign-in needs no login[^]*git check-ignore test-login\.local/);
+  // only the lead asks the user about a new task before the work starts
+  assert.ok(/\n11\. Before you do or hand out a new task from the user.*always tell them in a line or two how you understood it/.test(web) && !worker.includes("\n11. "));
   assert.match(worker, new RegExp(`${self} --done app worker "<summary>"\\. [^\n]* End your turn after it: the session is cleared`));
   assert.ok(worker.includes(`${self} --session <session id> [word]`) && !worker.includes("\n9. "));
   assert.ok(worker.includes(`- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n`));
@@ -592,6 +605,14 @@ test("nothing is typed into a question that Claude Code asks the user, also when
   for (let i = 0; i < 50 && !prompts().length; i++) execFileSync("sleep", ["0.2"]);
   assert.match(prompts().join("\n"), /^agent prompt api \[job 1, step 1 of \d\] One/);
   assert.ok(!fs.existsSync(state("app", "api.pending.jsonl")));
+
+  // the user's comments from the git diff window: the same way
+  assert.strictEqual(runIn("1. a.ts:2\nWhy?", {}, "--comments", "app", "api"), "");
+  assert.match(prompts().at(-1), /^agent prompt api 1\. a\.ts:2/);
+  fs.writeFileSync(path.join(home, "asking-api"), "");
+  assert.match(runIn("2. b.ts:1", {}, "--comments", "app", "api"), /"api" can't take a message now/);
+  assert.match(runIn("{}", {}, "--hook-prompt", "app", "api"), /except comments on your changes[^]*2\. b\.ts:1/);
+  assert.throws(() => runIn("x", {}, "--comments", "app", "nobody"), /no agent "nobody"/);
 });
 
 // the team graph as install.sh puts it: it knows about open questions, usage limits and who waits for whom
