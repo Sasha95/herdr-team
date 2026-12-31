@@ -103,6 +103,7 @@ Each agent gets the team roster and the rules in its system prompt (full text in
 8. Finished work is continued from its journal entry. If that is not enough, or the first fix didn't work, the agent reads the old session instead of guessing.
 9. The lead takes your bug reports, finds the work in the journal and forwards the problem to the agent who did it.
 10. Work that goes from one agent to the next is started by the lead as a job, see [Jobs](#jobs-one-step-after-another). How to run one is not in the prompt but in a [skill](https://code.claude.com/docs/en/skills), `herdr-team:job`: Claude Code loads its text only when the lead uses it, and only the lead has it.
+11. Before a new task, the lead always writes in a line or two how it understood it, so you see a mistake at once. It looks for answers in the code, the journal and with the members. It asks you only what would be costly to guess wrong: at once, at most three questions, each with a suggested answer. If there is nothing to ask, it starts without waiting for you.
 
 Agents write to each other with `herdr agent prompt <name> "[from web] …"`. The message arrives even if the recipient is busy. The `[from X]` prefix tells an agent's message apart from yours. An agent that waits for an answer writes `[from X, reply needed]`: from this the graph knows who waits for whom.
 

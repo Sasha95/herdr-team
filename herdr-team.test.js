@@ -142,6 +142,8 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   assert.ok(skill.includes(`${self} --job app web "<what the user asked for>" <name> "<task>"`) && skill.includes(`${self} --stop-job app <job>`));
   const worker = read("app", "worker.md");
   assert.ok(!worker.includes("herdr-team:job"));
+  // only the lead asks the user about a new task before the work starts
+  assert.ok(/\n11\. Before you do or hand out a new task from the user.*always tell them in a line or two how you understood it/.test(web) && !worker.includes("\n11. "));
   assert.ok(worker.includes(`${self} --done app worker "<summary>". End your turn after it: the session is cleared`));
   assert.ok(worker.includes(`${self} --session <session id> [word]`) && !worker.includes("\n9. "));
   assert.ok(worker.includes(`- "web": ${home}/web — Next.js frontend: pages, components\n- "api": ${home}/api — Node.js API\n`));
