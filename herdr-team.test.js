@@ -71,7 +71,7 @@ const lines = (out) => out.trim().split("\n").sort();
 const app = "# name path role\nweb  ~/web   Next.js frontend: pages,  components\n\napi  ~/api   Node.js API\nworker ~/worker Background jobs\n";
 const may = (...names) => names.flatMap((n) => [`Bash(herdr agent prompt ${n}:*)`, `Bash(herdr agent wait ${n}:*)`]);
 const own = (team, name) => [`Bash(${self} --done ${team} ${name}:*)`, `Bash(${self} --journal ${team}:*)`, `Bash(${self} --session:*)`,
-  `Bash(${self} --serious ${team} ${name}:*)`, `Bash(${self} --solved ${team} ${name}:*)`, `Bash(${self} --problems ${team})`];
+  `Bash(${self} --serious ${team} ${name}:*)`, `Bash(${self} --solved ${team} ${name}:*)`, `Bash(${self} --problems ${team})`, "Skill(live-check)"];
 const leads = (team, name) => [`Bash(${self} --teams)`, `Bash(${self} --job ${team} ${name}:*)`, `Bash(${self} --jobs ${team})`, `Bash(${self} --stop-job ${team}:*)`, "Skill(herdr-team:job)"];
 
 test("starts missing teammates with team rules, leaves running ones alone, opens the graph by the lead", () => {
@@ -142,6 +142,8 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   assert.ok(skill.includes(`${self} --job app web "<what the user asked for>" <name> "<task>"`) && skill.includes(`${self} --stop-job app <job>`));
   const worker = read("app", "worker.md");
   assert.ok(!worker.includes("herdr-team:job"));
+  // everyone checks live, and a test password stays out of git
+  for (const rules of [web, worker]) assert.match(rules, /skills\/live-check\/SKILL\.md[^]*git check-ignore test-login\.local/);
   // only the lead asks the user about a new task before the work starts
   assert.ok(/\n11\. Before you do or hand out a new task from the user.*always tell them in a line or two how you understood it/.test(web) && !worker.includes("\n11. "));
   assert.ok(worker.includes(`${self} --done app worker "<summary>". End your turn after it: the session is cleared`));

@@ -103,7 +103,9 @@ Each agent gets the team roster and the rules in its system prompt (full text in
 8. Finished work is continued from its journal entry. If that is not enough, or the first fix didn't work, the agent reads the old session instead of guessing.
 9. The lead takes your bug reports, finds the work in the journal and forwards the problem to the agent who did it.
 10. Work that goes from one agent to the next is started by the lead as a job, see [Jobs](#jobs-one-step-after-another). How to run one is not in the prompt but in a [skill](https://code.claude.com/docs/en/skills), `herdr-team:job`: Claude Code loads its text only when the lead uses it, and only the lead has it.
-11. Before a new task, the lead always writes in a line or two how it understood it, so you see a mistake at once. It looks for answers in the code, the journal and with the members. It asks you only what would be costly to guess wrong: at once, at most three questions, each with a suggested answer. If there is nothing to ask, it starts without waiting for you.
+11. Before a new task, the lead always writes in a line or two how it understood it, so you see a mistake at once. It looks for answers in the code, the journal and with the members. It asks you only what would be costly to guess wrong: all at once, as many questions as it takes, each with a suggested answer. If there is nothing to ask, it starts without waiting for you.
+
+Before an agent says that a task is done, it also tries it live, see [Live check](#live-check).
 
 Agents write to each other with `herdr agent prompt <name> "[from web] …"`. The message arrives even if the recipient is busy. The `[from X]` prefix tells an agent's message apart from yours. An agent that waits for an answer writes `[from X, reply needed]`: from this the graph knows who waits for whom.
 
@@ -115,6 +117,16 @@ An example with three agents. Agent `web` was given the task "Let users export t
 3. `api` added the endpoint and replied to `web`.
 
 Each agent changes only its own project.
+
+### Live check
+
+Tests and a build can pass while the page is broken. So when a change can be seen in the running project, the agent starts the project and tries it the way you would, before it says that the task is done. The result says what it tried and what it could not try.
+
+- **How to start and sign in** is in a skill of the project, `.claude/skills/live-check/SKILL.md`. The agent writes it the first time and tells you, so you can look it over. **What to try** is not in it: the agent works that out from each task.
+- **A test login** you give once, to the agent of the project: "the test login is …, the password is …". It keeps them in `test-login.local` in the project folder, adds that file to `.gitignore` and uses it from then on. The skill names only the file. The password is stored there as plain text and stays in the conversation where you typed it, so give only a test account, never a real one.
+- It checks only a local or test environment, never production. Trying a page needs a browser the agent can use, such as Playwright in the project or Claude in Chrome. Without one it says that the page was not checked live.
+
+This is a rule for the agent. The script does not enforce it, unlike the [check of a job step](#jobs-one-step-after-another).
 
 ### Jobs: one step after another
 
