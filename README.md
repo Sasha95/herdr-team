@@ -108,6 +108,8 @@ Agents write to each other with `herdr agent prompt <name> "[from web] …"`. Th
 
 While you are typing in an agent's pane, nothing is typed into it. A message from another agent waits until you have sent yours: the sender's command pauses for up to five minutes, then it is refused and the sender sends it again later. A job message, or one the agent could not take, comes with your message instead, or by itself once you have deleted your text. Scheduled tasks and reminders wait too, and the `/clear` after a finished task is skipped: the agent keeps its context. herdr-team reads the input box through the team graph, so this needs the graph installed by `./install.sh`.
 
+This pause, the arrows in the graph, the permissions and the clearing after a finished task all hang on the Bash tool. A plugin with its own tool for running commands, such as `ctx_execute` in [context-mode](https://github.com/mksglu/context-mode), goes around them, so the rules tell the agents to run `herdr` and `herdr-team` only with Bash.
+
 An example with three agents. Agent `web` was given the task "Let users export their data to CSV":
 1. `web` added an Export button and handed out the rest. It asked `worker` for a job that builds the CSV file and said that `api` was waiting for the result. It asked `api` for a `POST /exports` endpoint that starts the job.
 2. `worker` added the job and wrote to `api`.

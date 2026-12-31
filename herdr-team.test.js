@@ -128,6 +128,8 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   assert.ok(web.includes(`\n- "api": ${home}/api — Node.js API\n- "worker": ${home}/worker — Background jobs\n\nTeam rules:`));
   assert.ok(!web.includes('- "web"'));
   assert.ok(web.includes('herdr agent prompt <name> "[from web] <text>"'));
+  // the hooks and permissions above are for Bash: another tool that runs commands would go around them
+  for (const name of ["web", "worker"]) assert.match(read("app", name + ".md"), /with the Bash tool only:\n  herdr agent prompt [^]*never through another tool that runs code \(such as ctx_execute/);
   assert.ok(web.includes("\n6. You are the lead of team \"app\": only you talk to other Herdr teams."));
   assert.ok(web.includes(`\nOther Herdr teams (fresh list: ${self} --teams):\nnone yet\n`));
   assert.ok(web.includes(`${self} --done app web "<summary>". Your own session is not cleared after it.`));
