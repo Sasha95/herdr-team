@@ -569,8 +569,9 @@ If that has to be fixed, hand it out as a task of its own."
   # UserPromptSubmit: what waited while the user was writing to the agent comes with their message, or with one of an agent
   teammate "$2" "$3" || exit 0
   rm -f "$root/$2/$3.limit.json" # it goes on after a usage limit, by itself or because somebody has written to it
-  # whose words it works on, for --hook-step: the user's own, or those of an agent, a job, the graph or the schedule
-  case $(jq -r '.prompt // empty') in
+  # whose words it works on, for --hook-step: the user's own, or those of an agent, a job, the graph or the schedule.
+  # Claude Code takes a long text that Herdr types for a pasted one and wraps it in <pasted_content id="...">
+  case $(jq -r '.prompt // "" | sub("^\\s*<pasted_content[^>]*>\\s*"; "")') in
   "[from "* | "[job "* | "[reminder]"* | "[scheduled task"* | "<cross-session-message"* | "<task-notification"*) echo team ;;
   *) echo user ;;
   esac > "$root/$2/$3.turn"

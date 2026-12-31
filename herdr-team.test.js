@@ -726,7 +726,7 @@ test("an agent that stops in the middle of its job step is asked about it once, 
   run("--job", "app", "web", 'Export to "CSV"', "api", "POST /exports", "worker", "Build the file");
   assert.deepStrictEqual(stops("worker"), nothing); // not its turn yet
 
-  prompt("api", '[job 1, step 1 of 2] Export to "CSV"');
+  prompt("api", '\n\n<pasted_content id="ef1f">\n[job 1, step 1 of 2] Export to "CSV"\n</pasted_content id="ef1f">'); // a long text comes like this
   const [first, silent] = stops("api");
   assert.deepStrictEqual([first.decision, silent], ["block", []]);
   assert.match(first.reason, /^Your step of job 1 \(Export to "CSV"\) is not finished, and the next agent waits for it\./);
