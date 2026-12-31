@@ -260,6 +260,7 @@ Without `--settings` the permissions are lost and the session is no longer clear
 
 - An agent gets the team roster at startup. If you add a member, the new agent knows everyone, but the agents already running don't learn about it. To let them know, close them and run `herdr-team` again: the agents start with a clean context.
 - Agent names in herdr are shared by all teams: two `web` agents in different teams conflict.
+- The pause while you are typing, the arrows in the graph, the permissions and the clearing after a finished task all hang on the Bash tool. A plugin with its own tool for running commands, such as `ctx_execute` in [context-mode](https://github.com/mksglu/context-mode), goes around them, so the rules tell the agents to run `herdr` and `herdr-team` only with Bash. It is a rule, not a lock.
 - When a new team starts, the leads of teams already running get permission to write to its lead. In testing, a lead that was already running replied to the new team without a restart. The team list in their prompt goes stale; they get a fresh one from `herdr-team --teams`.
 - After an update of herdr-team, run `./install.sh`, then `herdr-team` again, and restart the graph and the agents (the schedule: move its file away, wait half a minute, put it back and run `herdr-team --schedule`): those already running keep their old rules, hooks and status line.
 - herdr-team looks at the agent's input box just before it types into it. A key you press in that same instant can still land in the middle of a message.
