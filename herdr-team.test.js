@@ -283,7 +283,7 @@ test("an old session is read in short or by a word, and only if a journal knows 
   const projects = path.join(home, ".claude", "projects", "p");
   fs.mkdirSync(projects, { recursive: true });
   const talk = [
-    said("[from web] make exports"), said("caveat", { isMeta: true }), said("inner", { isSidechain: true }),
+    said('\n\n<pasted_content id="ef1f">\n[from web] make exports\n</pasted_content id="ef1f">'), said("caveat", { isMeta: true }), said("inner", { isSidechain: true }),
     answer("A queue\nfits better. " + "x".repeat(400)), bash("t1", "npm test"), result("t1", "14 passed, queue ok"),
     bash("t2", "npm run lint"), result("t2", [{ type: "text", text: "no such script" }], true), peer("[from web] and\nimports"),
     { type: "assistant", timestamp: "2026-12-25T10:04:00Z", message: { content: [{ type: "tool_use", id: "t3", name: "SendMessage", input: { to: "web", summary: "s", message: "[from api] ok" } }] } },

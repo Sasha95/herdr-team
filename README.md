@@ -268,7 +268,6 @@ worker  ~/app/worker  Background jobs: queues, scheduled tasks, emails
 - Such a message does not go through the input box. It comes at once even while you are typing there, your text stays as it is, and the sender doesn't have to wait. If Claude Code is asking you something, the question stays open and the message comes after your answer.
 - An agent with this line writes that way to everybody. The others get these messages too and can answer them. If an agent can't be reached, the sender falls back on `herdr agent prompt`: for example, one that was started without `--name`, by an older herdr-team.
 - The graph, the reminders, the journal and the jobs work as before. What herdr-team sends itself (the steps of a job, scheduled tasks, reminders, `m` in the graph) still goes through herdr.
-- Claude Code tells the recipient that such a message is not from you. So in auto mode it may refuse something risky that another agent asks for, for example a push, while the same request sent through herdr counts as your own words. That is safer, but an agent can stop where it went on before: then tell it yourself.
 - Claude Code holds a message between an agent that skips all permission questions (`bypassPermissions`) and one that doesn't: it asks you in the recipient's pane and drops the message after five minutes without an answer.
 
 To go back, delete the lines, run `herdr-team` with the file and restart the two agents.
@@ -276,6 +275,8 @@ To go back, delete the lines, run `herdr-team` with the file and restart the two
 ### Permissions
 
 Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, report serious problems, read the journal of its team and the sessions named in the journals. The lead may also write to the leads of other teams, list the teams (`herdr-team --teams`), and start and stop jobs. A permission rule for `SendMessage` can't name the recipient, so there a hook gives the permission, for messages to the same agents only. An agent that records a task runs the check of its project without confirmation: the command comes from your team file or from the project's `package.json`, never from another agent's message. The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
+
+In auto mode Claude Code also looks at who asks for something risky. In testing, an agent could not delete a branch or a folder that git ignores, or run `git push --force`, when a teammate passed your request on, however the message was sent. It could when you wrote the request to that agent yourself. An ordinary push went through either way.
 
 > ⚠️ An agent carries out its teammates' messages without your confirmation. A harmful instruction that reaches one agent (for example, from a web page) can spread to the others.
 
