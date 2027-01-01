@@ -714,6 +714,65 @@ test("messages: native: these agents write with SendMessage of Claude Code, whic
   assert.ok(fs.existsSync(state("app", "messages.tsv")));
 });
 
+test("extensions: the user's own rules, permissions and plugins, for the whole team or one agent", () => {
+  const { home, run, runIn, teamFile, state, read, allow } = setup();
+  const put = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
+    fs.writeFileSync(path.join(home, file), text);
+  };
+  put("extensions/style.md", "Write commit messages in Russian.");
+  put("extensions/my logs/rules.md", "never found: names have no spaces");
+  put(".config/herdr-team/extensions/style.md", "not this one: the folder of the team comes first");
+  put(".config/herdr-team/extensions/logs/rules.md", "Read the log after each change.");
+  put(".config/herdr-team/extensions/logs/permissions.json", '{"allow": ["Bash(tail:*)"], "deny": ["Bash(rm:*)"]}');
+  put("extensions/tools/skills/deploy/SKILL.md", "---\nname: deploy\ndescription: d\n---\n");
+  put("extensions/tools/permissions.json", '{"ask": ["Bash(git push:*)"]}');
+  const file = teamFile("app", "use: style\nweb ~/web Frontend\n  use: logs, tools\n  check: make test\napi ~/api API\nworker ~/worker Jobs\n  use: style\n  use: logs\n");
+  const env = { XDG_CONFIG_HOME: path.join(home, ".config") };
+  const check = () => {
+    assert.match(read("app", "web.md"), /from the extension "style".*follow these:\n\nWrite commit messages in Russian\.\n\nRules of the user, from the extension "logs".*\n\nRead the log after each change\.\n$/);
+    assert.ok(read("app", "api.md").includes("in Russian.") && !read("app", "api.md").includes("Read the log"));
+    assert.strictEqual(read("app", "worker.md").split("in Russian.").length, 2); // once, though it is named twice
+    assert.strictEqual(read("app", "team.tsv").trim().split("\n").length, 3);
+    const web = JSON.parse(read("app", "web.settings.json")).permissions;
+    assert.deepStrictEqual([web.allow.at(-1), web.ask, web.deny], ["Bash(tail:*)", ["Bash(git push:*)"], ["Bash(rm:*)"]]);
+    assert.deepStrictEqual(Object.keys(JSON.parse(read("app", "api.settings.json")).permissions), ["allow"]);
+    const starts = fs.readFileSync(path.join(home, "calls"), "utf8").split("\n").filter((c) => c.startsWith("agent start"));
+    // only what has something for Claude Code to load is a plugin
+    assert.ok(starts.filter((c) => c.startsWith("agent start web")).every((c) => c.endsWith(`--plugin-dir ${state("app")}/lead-skills --plugin-dir ${home}/extensions/tools`)));
+    assert.ok(starts.filter((c) => c.startsWith("agent start worker")).every((c) => !c.includes("--plugin-dir")));
+    assert.ok(allow("app", "worker.settings.json").includes("Bash(tail:*)"));
+  };
+  runIn("", env, file);
+  check();
+  // without the file the team keeps its extensions, and their new text is read
+  fs.renameSync(file, path.join(home, "app.old"));
+  fs.mkdirSync(path.join(home, "web"));
+  runIn("", { ...env, cwd: path.join(home, "web") });
+  check();
+
+  // a mistake stops the start, and what was written before stays
+  const before = read("app", "web.md");
+  const fails = (...args) => {
+    try { runIn("", ...args); } catch (e) { return e.stderr; }
+    assert.fail("it started");
+  };
+  assert.match(fails(env, teamFile("app", "web ~/web Frontend\n  use: lgos\n")), /no extension "lgos" in .*\/extensions, .*\/\.config\/herdr-team\/extensions\n$/);
+  put("extensions/tools/permissions.json", '{"allow": "Bash(ls)"}');
+  assert.match(fails(env, teamFile("app", "web ~/web Frontend\n  use: tools\n")), /tools\/permissions\.json has to be/);
+  put("extensions/empty/rule.md", "a typo");
+  assert.match(fails(env, teamFile("app", "web ~/web Frontend\n  use: empty\n")), /empty has no rules\.md/);
+  fs.renameSync(path.join(home, "app.txt"), path.join(home, "app.old"));
+  put("extensions/tools/permissions.json", "{}");
+  fs.renameSync(path.join(home, "extensions/style.md"), path.join(home, "extensions/old.md"));
+  assert.match(fails({ ...env, cwd: path.join(home, "web") }), /style\.md is gone/);
+  assert.strictEqual(read("app", "web.md"), before);
+
+  // no "use:" any more: nothing is left of them
+  run(teamFile("app", "web ~/web Frontend\n"));
+  assert.ok(!read("app", "web.md").includes("extension") && !allow("app", "web.settings.json").includes("Bash(tail:*)"));
+});
+
 test("a usage limit that ends a turn is only noted, until the agent's next prompt: Claude Code goes on by itself", () => {
   const { home, runIn, run, teamFile, state, read } = setup();
   installGraph(home);
