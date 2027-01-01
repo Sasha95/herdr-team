@@ -2,6 +2,7 @@
 # Any number of members, one per line. The first line is the lead: the team talks to other teams through it.
 # "use:" turns on your own extensions (see README): above the first member for the whole team, under a member for it alone.
 # "check:" under a member: what has to pass before its task counts as finished. Without it: test and build of its package.json.
+# "messages: native" under a member: it writes to the others with SendMessage of Claude Code (to try out, see README).
 web     ~/app/web     Next.js frontend: pages, components, API calls
 api     ~/app/api     Node.js API: the HTTP API the frontend uses
 worker  ~/app/worker  Background jobs: queues, scheduled tasks, emails

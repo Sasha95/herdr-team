@@ -35,7 +35,13 @@ The script:
 - adds rows to the herdr sidebar (`~/.config/herdr/config.toml`) and reloads the config;
 - links the `diff-window` folder to herdr as a plugin: the window with an agent's git diff. Herdr runs it from this folder, so after moving the repository run the script again.
 
-Running it again duplicates nothing. Agents started before the installation show their links after a restart.
+To call `herdr-team` from any folder, as the examples below do, link it into a folder of your `PATH`:
+
+```bash
+ln -s "$PWD/herdr-team" ~/.local/bin/herdr-team
+```
+
+Running `install.sh` again duplicates nothing. Agents started before the installation show their links after a restart.
 
 If `config.toml` already has its own `[ui.sidebar.agents]`, the script leaves it alone. Add the rows by hand:
 
@@ -51,6 +57,53 @@ rows = [
 ```
 
 A variant for Claude agents only, with a colored branch: [examples/herdr-config.toml](examples/herdr-config.toml).
+
+## Commands and settings
+
+| Command | What it does |
+|---|---|
+| `herdr-team app.txt` | starts the [team](#agent-team) from its file, or adds the members that are not running |
+| `herdr-team` | starts the team of this folder and goes to its lead |
+| `herdr-team --teams` | all teams started on this computer, see [Multiple teams](#multiple-teams) |
+| `herdr-team --journal app [word]` | [finished tasks](#journal-and-clean-sessions): the latest 20, or all that mention the word |
+| `herdr-team --session <id> [word]` | an old session from a journal, in short or the parts with the word |
+| `herdr-team --clear app web` | has `web` write down what is open, then clears its session |
+| `herdr-team --jobs app` | [jobs](#jobs-one-step-after-another) and where they are |
+| `herdr-team --stop-job app 3` | stops job 3 |
+| `herdr-team --problems app` | [serious problems](#problems-you-see-only-the-serious-ones): open ones and the latest solved |
+| `herdr-team --schedule app` | the [schedule](#schedule), mistakes in it, and what was given last |
+
+The agents run these themselves, you normally don't need them:
+
+| Command | What it does |
+|---|---|
+| `herdr-team --done app web "summary"` | records a finished task, if the [check](#the-check-of-a-project) passes. `--step 3`: it was the step of job 3 (`--step none`: it was something else, the step stays open). `--unchecked "why"`: the check fails, but not because of this task. `--open`: unfinished work, before a clearing |
+| `herdr-team --job app web "title" api "task" worker "task"` | starts a job; only the lead, here `web`, may |
+| `herdr-team --serious app web "text"` | reports a serious problem to you |
+| `herdr-team --solved app web 3 "how"` | closes serious problem 3 |
+
+`--comments` and `--hook-…` are only for the diff window and the hooks.
+
+What you can write besides the members themselves:
+
+| Where | What |
+|---|---|
+| `check:` under a member in the team file | [what has to pass](#the-check-of-a-project) before its task counts as finished |
+| `messages: native` under a member | [native messages](#native-messages-to-try-out) |
+| `use:` under a member, or above the first one for all | [extensions](#extensions-your-own-rules): your own rules, permissions, skills and hooks |
+| `app.schedule.txt` next to `app.txt` | the [schedule](#schedule) |
+
+In all these files a line that starts with `#` is a comment.
+
+Environment variables, all optional:
+
+| Variable | What it does |
+|---|---|
+| `HERDR_TEAM_REMIND=0` | the graph sends no [reminders](#reminders) |
+| `HERDR_TEAM_DIFF` | another viewer for the [git diff](#git-diff-of-an-agent) |
+| `HERDR_TEAM_TYPING_WAIT` | how many seconds an agent's message waits while you are typing to the recipient, 300 by default. Keep it below 330, where Claude Code stops the hook that waits |
+| `HERDR_BIN_PATH` | where `herdr` is, if not in `PATH` |
+| `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR` | other folders instead of `~/.local/state`, `~/.config` and, for the old sessions, `~/.claude` |
 
 ## Agent team
 
@@ -106,6 +159,8 @@ Each agent gets the team roster and the rules in its system prompt (full text in
 11. Before a new task, the lead always writes in a line or two how it understood it, so you see a mistake at once. It looks for answers in the code, the journal and with the members. It asks you only what would be costly to guess wrong: all at once, as many questions as it takes, each with a suggested answer. If there is nothing to ask, it starts without waiting for you.
 
 Before an agent says that a task is done, it also tries it live, see [Live check](#live-check).
+
+The agents also know where this README is and may read it without asking you. So you can ask any of them how something works here, or tell it what you want: "run the tests every evening", "all agents should write commit messages in English". It finds the section, and changes the team file, the schedule or an extension for you. The README itself is not in the prompt, only its path and a list of what it covers.
 
 Agents write to each other with `herdr agent prompt <name> "[from web] …"`. The message arrives even if the recipient is busy. The `[from X]` prefix tells an agent's message apart from yours. An agent that waits for an answer writes `[from X, reply needed]`: from this the graph knows who waits for whom.
 
@@ -324,7 +379,7 @@ If rules are not enough, make a folder instead of a file. Every part is optional
 
 ### Permissions
 
-Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, report serious problems, read the journal of its team and the sessions named in the journals. The lead may also write to the leads of other teams, list the teams (`herdr-team --teams`), and start and stop jobs. A permission rule for `SendMessage` can't name the recipient, so there a hook gives the permission, for messages to the same agents only. An agent that records a task runs the check of its project without confirmation: the command comes from your team file or from the project's `package.json`, never from another agent's message. The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
+Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, report serious problems, read the journal of its team, the sessions named in the journals and this README. The lead may also write to the leads of other teams, list the teams (`herdr-team --teams`), and start and stop jobs. A permission rule for `SendMessage` can't name the recipient, so there a hook gives the permission, for messages to the same agents only. An agent that records a task runs the check of its project without confirmation: the command comes from your team file or from the project's `package.json`, never from another agent's message. The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
 
 In auto mode Claude Code also looks at who asks for something risky. In testing, an agent could not delete a branch or a folder that git ignores, or run `git push --force`, when a teammate passed your request on, however the message was sent. It could when you wrote the request to that agent yourself. An ordinary push went through either way.
 
@@ -431,10 +486,10 @@ In this example, `api` has finished its task and its session is cleared, `web` w
 - An arrow goes from the agent that waits to the one it waits for, with the time on it. It turns from blue to red over 15 minutes, or at once if the agent is stuck. Two agents that wait for each other have an arrow at both ends.
 - One agent is always picked (thick frame), at first the lead. `←→`, `Tab`, the agent's number or a click pick another. The bottom line shows what the keys do for it; they work while the graph's pane is focused, in a Russian layout too:
   - `d`, `Enter` or its number once more: its [git diff](#git-diff-of-an-agent);
-  - `m`: write to it without leaving the graph. Type the message in the bottom line, `Enter` sends it, `Esc` drops it. The agent gets it as a message from you; a busy one reads it after its current step;
+  - `m`: write to it without leaving the graph. Type or paste the message in the bottom line, `Enter` sends it, `Esc` drops it, `Ctrl+W` deletes a word and `Ctrl+U` everything. The agent gets it as a message from you; a busy one reads it after its current step;
   - `c`: [clear its context](#journal-and-clean-sessions), after a warning window over the graph: `Enter` clears, any other key or a click cancels. At 75% the node starts to blink `⚠ clear context`: Claude Code compacts a 200k context at about 83%;
   - `x`: stop an agent that is working, like `Esc` in its own pane. Its context stays, so you can go on with `m`.
-- A click on a line of the feed opens that line: a message, or the whole summary of a finished task. To select text in this pane, hold Shift (Option in some macOS terminals).
+- A click on a line of the feed opens that line: a message, or the whole summary of a finished task. A click on another team opens the latest message with it. To select text in this pane, hold Shift (Option in some macOS terminals).
 - Under the agent's task are its branch (`⎇ main`) and a bar showing how full its context is (`▰▰▰▱▱ 52%`: green, yellow, orange, red near 90%). The percentage comes from the status line that `herdr-team` sets up for each agent of the team. Until that status line is working (the agent was started before it), the graph takes the branch from git and the context size from the transcript, divided by the model's window as already reported by any status line (`~/.local/state/herdr-agent-graph/windows.json`): `≈28%`. If the window is not known yet, it shows tokens (`context ≈101k`). The agent's status line shows who it is, the same branch and context: `web, lead of app · ⎇ main · ◑ 52% · Opus`.
 - Between them is how much the agent has changed: `4 files +23 −3`, new files included. While there are uncommitted changes, only they are counted; when everything is committed, it is what the branch has added to the main one, marked `committed`. `⚠ 4 files +23 −3 also web` means that `web` has changed some of the same files in another worktree of the same repository: expect a conflict. For agents that work in one folder this can't be told, git doesn't know whose change it is.
 - Each message travels as a dot from sender to recipient, with the first words of its text.
