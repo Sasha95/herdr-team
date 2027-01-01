@@ -51,6 +51,13 @@ self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 graph="$HOME/.claude/hooks/agent-graph.py"
 schedule="$HOME/.claude/hooks/team-schedule.py"
 tab=$(printf '\t')
+# the README next to the script itself, also when it is called by a link to it
+readme=$self
+while [ -L "$readme" ]; do
+  link=$(readlink "$readme")
+  case $link in /*) readme=$link ;; *) readme=$(dirname "$readme")/$link ;; esac
+done
+readme=$(cd "$(dirname "$readme")" && pwd -P)/README.md
 
 # teams: TEAM<TAB>NAME<TAB>PATH<TAB>ROLE of every team started here, each team's lead first
 teams() {
@@ -863,6 +870,15 @@ Check your work live. Tests and a build miss a lot, so before you say that a tas
 - Only the local or a test environment and a test account, never production: no real payments, no messages to real people. Stop what you started.
 - In the result say what you tried and what you saw. If something could not be tried (no login, no browser tools), don't wait: finish the rest and say plainly what is not checked live and what you need for it.
 EOF
+  # the agents know where it is described what herdr-team can do; the description itself would be a part of each request
+  if [ -f "$readme" ]; then
+    file=$(sed 's/\.schedule\.txt$/.txt/' "$dir/schedule.path" 2>/dev/null)
+    [ -f "$file" ] && file=" The file of this team: $file." || file=
+    cat <<EOF
+
+What herdr-team can do for the user is described in $readme: the team file (members, checks, native messages), extensions with the user's own rules, permissions and skills, the schedule, jobs, the journal, the team graph and its keys, the git diff window, restarting agents, all commands. When the user asks about any of it, or wants something it may already do (a task every morning, a rule for all agents, a check before a task is finished), don't guess and don't build it yourself: list the headings (grep -n "^#" $readme), then read the section you need.$file Change the team file, the schedule or an extension only when the user asks for it, and say what has to be restarted.
+EOF
+  fi
   if [ "$1" = "$lead" ]; then middle="It is yours to decide, also when a teammate brings it to you: answer with a decision or a next attempt, have another agent help, look into it yourself. Tell the user about it in the final result."
   else middle="Write to the lead \"$lead\" (\"[from $1, reply needed]\"): what is wrong, what you have tried, what you suggest; go on when the answer comes."; fi
   cat <<EOF
@@ -972,10 +988,11 @@ printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
   [ "$name" = "$lead" ] && leads_team=true && lead_skills "$name"
   { printf '%s\n' "$members" | awk -F'\t' -v me="$name" '$1 != me { print $1 }'
     if $leads_team; then printf '%s\n' "$leads" | cut -f2; fi; } | grep . |
-    jq -R . | jq -cs --argjson lead "$leads_team" --arg self "$self" --arg team "$label" --arg me "$name" --arg sl "$status_line" --argjson ext "$(permissions_of "$name")" \
+    jq -R . | jq -cs --argjson lead "$leads_team" --arg self "$self" --arg team "$label" --arg me "$name" --arg sl "$status_line" --arg readme "$([ ! -f "$readme" ] || echo "$readme")" --argjson ext "$(permissions_of "$name")" \
       '{permissions: ({allow: ([.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"]
            + ["Bash(\($self) --done \($team) \($me):*)", "Bash(\($self) --journal \($team):*)", "Bash(\($self) --session:*)",
               "Bash(\($self) --serious \($team) \($me):*)", "Bash(\($self) --solved \($team) \($me):*)", "Bash(\($self) --problems \($team))", "Skill(live-check)"]
+           + if $readme != "" then ["Read(/\($readme))"] else [] end
            + if $lead then ["Bash(\($self) --teams)", "Bash(\($self) --job \($team) \($me):*)", "Bash(\($self) --jobs \($team))", "Bash(\($self) --stop-job \($team):*)", "Skill(herdr-team:job)"] else [] end
            + $ext.allow)} + ($ext | del(.allow) | with_entries(select(.value != [])))),
         hooks: {

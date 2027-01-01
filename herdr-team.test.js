@@ -72,7 +72,7 @@ const lines = (out) => out.trim().split("\n").sort();
 const app = "# name path role\nweb  ~/web   Next.js frontend: pages,  components\n\napi  ~/api   Node.js API\nworker ~/worker Background jobs\n";
 const may = (...names) => names.flatMap((n) => [`Bash(herdr agent prompt ${n}:*)`, `Bash(herdr agent wait ${n}:*)`]);
 const own = (team, name) => [`Bash(${self} --done ${team} ${name}:*)`, `Bash(${self} --journal ${team}:*)`, `Bash(${self} --session:*)`,
-  `Bash(${self} --serious ${team} ${name}:*)`, `Bash(${self} --solved ${team} ${name}:*)`, `Bash(${self} --problems ${team})`, "Skill(live-check)"];
+  `Bash(${self} --serious ${team} ${name}:*)`, `Bash(${self} --solved ${team} ${name}:*)`, `Bash(${self} --problems ${team})`, "Skill(live-check)", `Read(/${path.join(__dirname, "README.md")})`];
 const leads = (team, name) => [`Bash(${self} --teams)`, `Bash(${self} --job ${team} ${name}:*)`, `Bash(${self} --jobs ${team})`, `Bash(${self} --stop-job ${team}:*)`, "Skill(herdr-team:job)"];
 
 test("starts missing teammates with team rules, leaves running ones alone, opens the graph by the lead", () => {
@@ -161,6 +161,45 @@ test("starts missing teammates with team rules, leaves running ones alone, opens
   // how serious a problem is: a member brings it to the lead, the lead decides, both can call the user
   for (const [name, rules] of [["web", web], ["worker", worker]]) assert.ok(rules.includes(`${self} --serious app ${name} "<what is wrong`));
   assert.ok(worker.includes('Write to the lead "web" ("[from worker, reply needed]")') && web.includes("It is yours to decide"));
+});
+
+test("the agents know where the README and the team file are, also when herdr-team is called by a link", () => {
+  const { home, run, teamFile, read, allow } = setup();
+  const readme = path.join(__dirname, "README.md");
+  const file = teamFile("app", app);
+  run(file);
+  for (const name of ["web", "worker"]) {
+    const text = read("app", name + ".md");
+    assert.ok(text.includes(`is described in ${readme}:`));
+    assert.ok(text.includes(`The file of this team: ${file}.`));
+  }
+  // started by its folder, from what is known about the team
+  fs.mkdirSync(path.join(home, "web"));
+  fs.mkdirSync(path.join(home, "bin"));
+  fs.symlinkSync(self, path.join(home, "herdr-team"));
+  fs.symlinkSync("../herdr-team", path.join(home, "bin", "herdr-team"));
+  execFileSync("sh", [path.join(home, "bin", "herdr-team")], {
+    cwd: path.join(home, "web"),
+    env: { ...process.env, HOME: home, XDG_STATE_HOME: path.join(home, "state"), HERDR_BIN_PATH: path.join(home, "herdr") },
+  });
+  const text = read("app", "worker.md");
+  assert.ok(text.includes(`is described in ${readme}:`) && text.includes(`The file of this team: ${file}.`));
+  assert.ok(text.includes(`${path.join(home, "bin", "herdr-team")} --done app worker`));
+  assert.ok(allow("app", "worker.settings.json").includes(`Read(/${readme})`));
+});
+
+// what is not in the README the agents can't find
+test("the README names every command, team file line and setting", () => {
+  const readme = fs.readFileSync(path.join(__dirname, "README.md"), "utf8");
+  const source = ["herdr-team", "agent-graph.py", "team-schedule.py", "diff-window/diff-window.py"].map((f) => fs.readFileSync(path.join(__dirname, f), "utf8"));
+  const commands = [...source[0].matchAll(/^(--[a-z-]+)\)/gm)].map((m) => m[1]).filter((c) => !c.startsWith("--hook-"));
+  const flags = [...source[0].matchAll(/^    (--[a-z]+)\) /gm)].map((m) => m[1]);
+  assert.ok(commands.length > 10 && flags.length === 3);
+  const keys = source[0].match(/\(check\|([a-z|]+)\):/)[0].match(/[a-z]+/g).map((k) => k + ":");
+  // these are for the tests, or passed by the graph to the diff window
+  const inner = ["HERDR_TEAM_NOTIFY_DELAY", "HERDR_TEAM_CLEAR_DELAY", "HERDR_TEAM_SCHEDULE_STEP", "HERDR_TEAM_SCRIPT", "HERDR_TEAM_JOURNAL", "HERDR_TEAM_AGENT", "HERDR_TEAM_COMMENTS"];
+  const settings = source.flatMap((s) => s.match(/HERDR_TEAM_[A-Z_]+/g) ?? []).filter((v) => !inner.includes(v));
+  assert.deepStrictEqual([...new Set([...commands, ...flags, ...keys, ...settings])].filter((w) => !readme.includes(w)), []);
 });
 
 test("a second team: its lead knows the first team, both leads may message each other, members may not", () => {
@@ -770,7 +809,7 @@ test("extensions: the user's own rules, permissions and plugins, for the whole t
 
   // no "use:" any more: nothing is left of them
   run(teamFile("app", "web ~/web Frontend\n"));
-  assert.ok(!read("app", "web.md").includes("extension") && !allow("app", "web.settings.json").includes("Bash(tail:*)"));
+  assert.ok(!read("app", "web.md").includes("from the extension") && !allow("app", "web.settings.json").includes("Bash(tail:*)"));
 });
 
 test("a usage limit that ends a turn is only noted, until the agent's next prompt: Claude Code goes on by itself", () => {
