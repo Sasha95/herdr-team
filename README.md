@@ -288,6 +288,40 @@ worker  ~/app/worker  Background jobs: queues, scheduled tasks, emails
 
 To go back, delete the lines, run `herdr-team` with the file and restart the two agents.
 
+### Extensions: your own rules
+
+Rules of your own don't go into herdr-team itself: an update would overwrite them. Put them in an extension and turn it on in the team file.
+
+The simplest extension is one text file, for example `~/.config/herdr-team/extensions/commits.md`:
+
+```
+Write commit messages in English, one line, with the ticket number from the branch name.
+```
+
+Turn it on with `use:`. Above the first member it is for the whole team, under a member only for that one. List several with commas:
+
+```
+use: commits
+web     ~/app/web     Next.js frontend: pages, components, API calls
+  use: design, deploy-log
+api     ~/app/api     Node.js API: the HTTP API the frontend uses
+```
+
+If rules are not enough, make a folder instead of a file. Every part is optional:
+
+| In `extensions/deploy-log/` | What it does |
+|---|---|
+| `rules.md` | added to the end of the agent's system prompt, so it always applies. Where it differs from the team rules, the agent is told to follow yours |
+| `permissions.json` | what the agent may do without asking you, has to ask about, or may not do, in the [format of Claude Code](https://code.claude.com/docs/en/permissions): `{"allow": ["Bash(tail:*)"], "ask": [], "deny": []}` |
+| `skills/`, `hooks/hooks.json`, `agents/`, `.mcp.json`, ... | the parts of an ordinary [Claude Code plugin](https://code.claude.com/docs/en/plugins-reference): skills load only when they are needed, hooks run a script of yours on an event |
+
+- **Where they are looked for:** first in `extensions/` next to the team file, then in `~/.config/herdr-team/extensions/`, for all your teams.
+- **After a change** in an extension or a `use:` line, run `herdr-team` with the team file again and [restart](#files-and-restarting) the agents it concerns.
+- **With a mistake** (no such extension, nothing in it, a broken `permissions.json`) the team does not start, and the message says what is wrong.
+- Everything in `rules.md` goes with each request of the agent. Keep it short and put long instructions in a skill.
+
+> ⚠️ An extension can give an agent permissions and run scripts on your computer. Turn on only those you have read, also when they come with a shared repository.
+
 ### Permissions
 
 Each agent may write without confirmation only to members of its own team: `Bash(herdr agent prompt <name>:*)` and `Bash(herdr agent wait <name>:*)`. It may also record its own tasks, report serious problems, read the journal of its team and the sessions named in the journals. The lead may also write to the leads of other teams, list the teams (`herdr-team --teams`), and start and stop jobs. A permission rule for `SendMessage` can't name the recipient, so there a hook gives the permission, for messages to the same agents only. An agent that records a task runs the check of its project without confirmation: the command comes from your team file or from the project's `package.json`, never from another agent's message. The permission is passed via `--settings` and applies only to the team's agents. Global settings are not changed. Without this permission, Claude Code asks for confirmation on every message, and in auto mode it blocks them.
@@ -309,7 +343,7 @@ herdr agent start web --kind claude --pane "$HERDR_PANE_ID" -- --name web --resu
   --plugin-dir ~/.local/state/herdr-team/app/lead-skills
 ```
 
-The last line is only for the lead: without it the lead has no skill for jobs.
+The last line is only for the lead: without it the lead has no skill for jobs. For each [extension](#extensions-your-own-rules) of the agent with skills, hooks or other parts of a plugin, add `--plugin-dir` with its folder; they are listed in `extensions.tsv` in the team's folder (`*` is the whole team).
 
 Without `--settings` the permissions are lost and the session is no longer cleared. Without the rules file, the agent forgets the rules after context compaction.
 

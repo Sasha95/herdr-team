@@ -41,6 +41,9 @@
 #     check: make test                          what has to pass before a task of the teammate above counts as finished;
 #                                               "check: none": nothing; no such line: the test and build of its package.json
 #     messages: native                          it writes to other agents with SendMessage of Claude Code, not with "herdr agent prompt"
+#     use: NAME, NAME                           extensions: the user's own rules, permissions, skills and hooks for it; above the first
+#                                               teammate: for the whole team. NAME is extensions/NAME/ or extensions/NAME.md, next to
+#                                               TEAM_FILE or in ~/.config/herdr-team
 # Teammates already running in Herdr are left alone. A lead started here gets the team graph on its right.
 herdr=${HERDR_BIN_PATH:-herdr}
 root="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-team"
@@ -753,15 +756,58 @@ fi
 dir="$root/$label"
 mkdir -p "$dir" || exit 1
 # NAME<TAB>PATH<TAB>ROLE, ~ expanded
-members=$(grep -v -E '^[[:space:]]*(#|$|check:|messages:)' "$team" |
+members=$(grep -v -E '^[[:space:]]*(#|$|check:|messages:|use:)' "$team" |
   awk -v home="$HOME" '{ n = $1; p = $2; sub(/^~/, home, p); $1 = $2 = ""; sub(/^ +/, ""); print n "\t" p "\t" $0 }')
 lead=$(printf '%s\n' "$members" | head -n 1 | cut -f1)
-# option KEY: NAME<TAB>VALUE of the teammates with a "KEY: VALUE" line under them
+# option KEY: NAME<TAB>VALUE of the teammates with a "KEY: VALUE" line under them; NAME is * for a line above all teammates
 option() {
   awk -v key="$1" '/^[ \t]*(#|$)/ { next }
-    /^[ \t]*(check|messages):/ { k = $0; sub(/:.*/, "", k); gsub(/[ \t]/, "", k); sub(/^[^:]*:[ \t]*/, ""); sub(/[ \t\r]+$/, "")
-      if (k == key && n != "" && $0 != "") print n "\t" $0; next }
+    /^[ \t]*(check|messages|use):/ { k = $0; sub(/:.*/, "", k); gsub(/[ \t]/, "", k); sub(/^[^:]*:[ \t]*/, ""); sub(/[ \t\r]+$/, "")
+      if (k == key && $0 != "") print (n == "" ? "*" : n) "\t" $0; next }
     { n = $1 }' "$team"
+}
+# extensions: what the user has written for the agents, apart from herdr-team. A folder with rules.md (added to the agent's system
+# prompt), permissions.json ({"allow": [...], "ask": [...], "deny": [...]}) and the parts of a Claude Code plugin, any of them; or
+# just the rules, as one file NAME.md.
+# is_plugin FOLDER: is there something for Claude Code to load
+is_plugin() {
+  for part in .claude-plugin/plugin.json skills commands agents hooks/hooks.json .mcp.json .lsp.json bin output-styles monitors SKILL.md; do
+    [ ! -e "$1/$part" ] || return 0
+  done
+  return 1
+}
+# extension NAME: where it is
+extension() {
+  looked=
+  for d in "$(cd "$(dirname "$team")" && pwd)/extensions" "${XDG_CONFIG_HOME:-$HOME/.config}/herdr-team/extensions"; do
+    for p in "$d/$1" "$d/$1.md"; do [ ! -e "$p" ] || { printf '%s\n' "$p"; return; }; done
+    looked="${looked:+$looked, }$d"
+  done
+  echo "herdr-team: no extension \"$1\" in $looked" >&2
+  return 1
+}
+# check_extension PATH: say what is wrong with it, before an agent starts without the rules the user counts on
+check_extension() {
+  if [ ! -e "$1" ]; then echo "herdr-team: the extension $1 is gone. Put it back, or take it out of the team file and start the team by that file" >&2
+  elif [ -d "$1" ] && [ ! -f "$1/rules.md" ] && [ ! -f "$1/permissions.json" ] && ! is_plugin "$1"; then
+    echo "herdr-team: the extension $1 has no rules.md, no permissions.json and no part of a Claude Code plugin" >&2
+  elif [ -f "$1/permissions.json" ] && ! jq -es 'length == 1 and (.[0] | type == "object" and (keys - ["allow", "ask", "deny"] == [])
+      and all(.[]; type == "array" and all(.[]; type == "string")))' "$1/permissions.json" >/dev/null 2>&1; then
+    echo "herdr-team: $1/permissions.json has to be {\"allow\": [\"Bash(...)\"], \"ask\": [], \"deny\": []}, any of the three" >&2
+  else return 0; fi
+  return 1
+}
+# extensions: NAME<TAB>PATH, NAME is * for the whole team
+if [ "$team" = "$dir/team.tsv" ]; then extensions=$(cat "$dir/extensions.tsv" 2>/dev/null)
+else
+  extensions=$(option use | awk -F'\t' '{ n = split($2, a, /[, \t]+/); for (i = 1; i <= n; i++) if (a[i] != "") print $1 "\t" a[i] }' |
+    while IFS=$tab read -r n e; do p=$(extension "$e") || exit 1; printf '%s\t%s\n' "$n" "$p"; done) || exit 1
+fi
+[ -z "$extensions" ] || printf '%s\n' "$extensions" | while IFS=$tab read -r n p; do check_extension "$p" || exit 1; done || exit 1
+printf '%s\n' "$extensions" > "$dir/extensions.tsv"
+# extensions_of NAME: the paths of a teammate's extensions, those of the whole team first
+extensions_of() {
+  for n in "*" "$1"; do printf '%s\n' "$extensions" | awk -F'\t' -v n="$n" '$1 == n { print $2 }'; done | awk '!seen[$0]++'
 }
 # team.tsv itself has no such lines, then they stay as they are
 [ "$team" = "$dir/team.tsv" ] || { option check > "$dir/checks.tsv"; option messages > "$dir/messages.tsv"; }
@@ -846,6 +892,18 @@ EOF
 If you wait for an answer (a question, a part you depend on, a task whose result you need), start with "[from $1, reply needed]": the team graph shows whom you wait for. Answers, reports and notices go without it.
 The message may span several lines. It arrives even if the agent is busy: it will read it after its current task. The reply does not come back from this command, it arrives as a separate message; if you can't continue without it, end your turn and tell the user whom you are waiting for. The agent_blocked error means the agent is waiting for the user's decision: wait for it (herdr agent wait <name> --until idle --until done --timeout 600000) and send again.
 EOF
+  extensions_of "$1" | while IFS= read -r p; do
+    [ -d "$p" ] && f=$p/rules.md || f=$p
+    [ -f "$f" ] || continue
+    printf '\nRules of the user, from the extension "%s". They add to the team rules; where the two differ, follow these:\n\n' "$(basename "$p" .md)"
+    cat "$f"
+    echo
+  done
+}
+# permissions_of NAME: {allow, ask, deny} of all its extensions together
+permissions_of() {
+  extensions_of "$1" | while IFS= read -r p; do [ ! -f "$p/permissions.json" ] || cat "$p/permissions.json"; done |
+    jq -cs '{allow: (map(.allow // []) | add // []), ask: (map(.ask // []) | add // []), deny: (map(.deny // []) | add // [])}'
 }
 
 # lead_skills NAME: what the lead needs only now and then, as a Claude Code plugin that only the lead loads (--plugin-dir).
@@ -884,14 +942,21 @@ fi
 # start NAME PANE PATH SESSION: Claude Code in the pane, going on with SESSION if there is one
 start() {
   rm -f "$dir/$1.limit.json"
+  name=$1 pane=$2 path=$3 resume=$4
+  # plugins: the skills of the lead, and the extensions that are more than rules
+  plugins=$(extensions_of "$name" | while IFS= read -r p; do [ ! -d "$p" ] || ! is_plugin "$p" || printf '%s\n' "$p"; done)
+  [ "$name" != "$lead" ] || plugins="$dir/lead-skills
+$plugins"
+  set -- --name "$name" ${resume:+--resume "$resume"} --append-system-prompt-file "$dir/$name.md" --settings "$dir/$name.settings.json"
+  while IFS= read -r p; do [ -z "$p" ] || set -- "$@" --plugin-dir "$p"; done <<EOF
+$plugins
+EOF
   # a fresh shell takes a moment before it accepts a command
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    [ "$1" = "$lead" ] && skills=$dir/lead-skills || skills=
-    out=$("$herdr" agent start "$1" --kind claude --pane "$2" -- --name "$1" ${4:+--resume "$4"} \
-      --append-system-prompt-file "$dir/$1.md" --settings "$dir/$1.settings.json" ${skills:+--plugin-dir "$skills"} </dev/null 2>&1)
+    out=$("$herdr" agent start "$name" --kind claude --pane "$pane" -- "$@" </dev/null 2>&1)
     case $out in *agent_pane_busy*) sleep 1 ;; *) break ;; esac
   done
-  echo "$1: $(printf '%s' "$out" | jq -r '.result.type // .error.message' 2>/dev/null) ($2, $3)"
+  echo "$name: $(printf '%s' "$out" | jq -r '.result.type // .error.message' 2>/dev/null) ($pane, $path)"
 }
 
 # the tabs are made one by one, the agents in them start at the same time
@@ -907,11 +972,12 @@ printf '%s\n' "$members" | { while IFS=$tab read -r name path role; do
   [ "$name" = "$lead" ] && leads_team=true && lead_skills "$name"
   { printf '%s\n' "$members" | awk -F'\t' -v me="$name" '$1 != me { print $1 }'
     if $leads_team; then printf '%s\n' "$leads" | cut -f2; fi; } | grep . |
-    jq -R . | jq -cs --argjson lead "$leads_team" --arg self "$self" --arg team "$label" --arg me "$name" --arg sl "$status_line" \
-      '{permissions: {allow: ([.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"]
+    jq -R . | jq -cs --argjson lead "$leads_team" --arg self "$self" --arg team "$label" --arg me "$name" --arg sl "$status_line" --argjson ext "$(permissions_of "$name")" \
+      '{permissions: ({allow: ([.[] | "Bash(herdr agent prompt \(.):*)", "Bash(herdr agent wait \(.):*)"]
            + ["Bash(\($self) --done \($team) \($me):*)", "Bash(\($self) --journal \($team):*)", "Bash(\($self) --session:*)",
               "Bash(\($self) --serious \($team) \($me):*)", "Bash(\($self) --solved \($team) \($me):*)", "Bash(\($self) --problems \($team))", "Skill(live-check)"]
-           + if $lead then ["Bash(\($self) --teams)", "Bash(\($self) --job \($team) \($me):*)", "Bash(\($self) --jobs \($team))", "Bash(\($self) --stop-job \($team):*)", "Skill(herdr-team:job)"] else [] end)},
+           + if $lead then ["Bash(\($self) --teams)", "Bash(\($self) --job \($team) \($me):*)", "Bash(\($self) --jobs \($team))", "Bash(\($self) --stop-job \($team):*)", "Skill(herdr-team:job)"] else [] end
+           + $ext.allow)} + ($ext | del(.allow) | with_entries(select(.value != [])))),
         hooks: {
           SessionStart: [{matcher: "startup|clear", hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-start \($team | @sh) \($me | @sh)"}]}],
           PreCompact: [{hooks: [{type: "command", timeout: 10, command: "\($self | @sh) --hook-compact \($team | @sh) \($me | @sh)"}]}],
